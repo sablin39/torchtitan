@@ -1,0 +1,1 @@
+rwkv7-kernels @ git+ssh://git@github.com/sablin39/rwkv-ops.git@edc2ab4f79cf0e0f5e09bf5a917757858df11d02

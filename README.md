@@ -107,6 +107,7 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | --- | --- | --- | --- | :---: |
 | [Llama 3](torchtitan/models/llama3) | 1B – 405B | Text | `llama3_8b`, `llama3_70b` | ✅ |
 | [Qwen3](torchtitan/models/qwen3) | 0.6B – 32B dense; 30B-A3B, 235B-A22B MoE | Text | `qwen3_14b` | ✅ |
+| [RWKV7](torchtitan/models/rwkv7) | 0.1B | Text | `rwkv7_0_1b` | |
 | [Qwen3.5](torchtitan/models/qwen3_5) / [3.6](torchtitan/models/qwen3_6) / [3.8](torchtitan/models/qwen3_8) | 0.8B – 397B-A17B; 2.4T-A95B (3.8) | Text, vision | | ✅ text |
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
