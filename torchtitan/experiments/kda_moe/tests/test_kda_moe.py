@@ -5,9 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import importlib.util
+import unittest
 
 import pytest
 import torch
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 
 from torchtitan.components.optim import AdamW, OptimizersContainer
 from torchtitan.config.parallelism import ParallelismConfig
@@ -73,6 +78,150 @@ def test_quantile_balancing_optimizer_hook() -> None:
             == 0
         )
         assert torch.count_nonzero(moe.router.tokens_per_expert_E) == 0
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("dmuon") is None,
+    reason="DMuon is an optional KDA optimizer dependency",
+)
+def test_dmuon_per_head_and_per_expert_matrix_policy() -> None:
+    from torchtitan_recipes.models.kda_moe import kda_moe_debugmodel_dmuon
+
+    recipe = kda_moe_debugmodel_dmuon(seq_len=128)
+    with torch.device("meta"):
+        model = recipe.model.build()
+    layouts = model.matrix_layouts()
+    expected_matrices = {
+        "q_proj.weight": ((128, 256),) * 2,
+        "k_proj.weight": ((128, 256),) * 2,
+        "v_proj.weight": ((128, 256),) * 2,
+        "forget_b.weight": ((128, 128),) * 2,
+        "output_gate.weight": ((128, 256),) * 2,
+        "forget_a.weight": ((128, 256),),
+        "output_proj.weight": ((256, 256),),
+        "routed_experts.w13.weight": ((128, 256),) * 16,
+        "routed_experts.w2.weight": ((256, 128),) * 8,
+        "shared_experts.w13.weight": ((512, 256),) * 2,
+        "shared_experts.w2.weight": ((256, 512),),
+        "router.gate.weight": ((8, 256),),
+    }
+    seen = set()
+    for name, parameter in model.named_parameters():
+        projection = next(
+            (suffix for suffix in expected_matrices if name.endswith(suffix)),
+            None,
+        )
+        if projection is None:
+            assert name not in layouts, name
+            continue
+        seen.add(projection)
+        matrices = tuple(
+            matrix.shape for matrix in layouts[name].compile(parameter.shape).matrices
+        )
+        assert matrices == expected_matrices[projection], name
+    assert seen == set(expected_matrices)
+
+
+@pytest.mark.multi_gpu
+@unittest.skipUnless(
+    torch.cuda.device_count() >= 2 and importlib.util.find_spec("dmuon"),
+    "requires dMuon and two CUDA devices",
+)
+class TestDMuonGlobalUpdate(DTensorTestBase):
+    @property
+    def world_size(self):
+        return 2
+
+    @property
+    def device_type(self):
+        return "cuda"
+
+    @with_comms(eager_init=True)
+    def test_clipped_head_updates_match_summed_gradients(self):
+        import dmuon
+        from dmuon.optim import direct_newton_schulz
+        from torch.distributed.fsdp import fully_shard
+
+        from torchtitan.components.optim import GradientClipper
+        from torchtitan.distributed import ParallelismContext
+        from torchtitan.distributed.fsdp import disable_fsdp_gradient_division
+        from torchtitan.experiments.kda_moe.dmuon import (
+            DMuon,
+            DMuonContainer,
+            DMuonGradientClipper,
+        )
+
+        device = torch.device("cuda", self.rank)
+        context = ParallelismContext(
+            dp_shard=2,
+            dp_replicate=1,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=self.world_size,
+            enable_sequence_parallel=False,
+        )
+        mesh = context.get_mesh("dp_shard")
+        model = torch.nn.Linear(2, 4, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            model.weight.zero_()
+            model.bias.zero_()
+        dmuon.dedicate_params(
+            model,
+            mesh,
+            predicate=lambda name, parameter: name == "weight",
+            param_policy_fn=lambda name, parameter: dmuon.DMuonParamPolicy(
+                route="muon",
+                matrix_layout=dmuon.MatrixLayout.view(2, 2, 2),
+                param_dtype=torch.bfloat16,
+                master_dtype=torch.bfloat16,
+                optim_dtype=torch.bfloat16,
+                grad_dtype=torch.float32,
+            ),
+        )
+        fully_shard(model, mesh=mesh)
+        disable_fsdp_gradient_division(model)
+        config = DMuon.Config(
+            pattern=".*",
+            lr=0.5,
+            adamw_lr=0.0,
+            momentum=0.0,
+            weight_decay=0.0,
+        )
+        optimizers = DMuonContainer.Config(optimizers=[config]).build(
+            model_parts=[model]
+        )
+        (optimizer,) = optimizers
+        clipper = DMuonGradientClipper(GradientClipper.Config(), optimizer=optimizer)
+
+        parameters = list(model.parameters())
+        inputs = torch.eye(2, device=device, dtype=torch.bfloat16)
+        errors = torch.tensor(
+            [[1, 2, 3, 4], [2, 0, 0, -1]], device=device, dtype=torch.bfloat16
+        )
+        model(inputs[self.rank]).backward(errors[self.rank])
+        weight_grad = errors.T.float()
+        bias_grad = errors.sum(0).float()
+        expected_norm = torch.cat([weight_grad.flatten(), bias_grad]).norm()
+        norm = clipper.clip_grad_norm_(parameters, 1.0, parallelism_context=context)
+        torch.testing.assert_close(norm, expected_norm)
+        coef = 1.0 / (expected_norm + 1e-6)
+        torch.testing.assert_close(
+            model.bias.grad.full_tensor(), (bias_grad * coef).bfloat16()
+        )
+        optimizers.step()
+
+        coefficients = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+        updates = torch.cat(
+            [
+                direct_newton_schulz(head, coefficients=coefficients)
+                for head in (weight_grad * coef).chunk(2)
+            ]
+        ).bfloat16()
+        expected = torch.zeros_like(updates).add_(updates, alpha=-0.5 * 0.2 * 2**0.5)
+        with torch.no_grad():
+            torch.testing.assert_close(model(inputs).T, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

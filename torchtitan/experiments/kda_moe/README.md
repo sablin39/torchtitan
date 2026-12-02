@@ -107,9 +107,91 @@ run-specific output placement. A local Python recipe can use `partial` with
 `num_tokens_per_microbatch_per_dp_rank`, `max_num_documents`, and
 `loss_num_chunks`, and select that factory with `MODULE` and `CONFIG`.
 
-The CPU test exercises the quantile-balancing optimizer hook and tied weights.
-The GPU test passes seven odd-length documents and four repeated terminal
-offsets through cuDNN forward/backward and checks finite gradients:
+## DMuon
+
+Select `kda_moe_debugmodel_dmuon`, `kda_moe_s_dmuon`, `kda_moe_m_dmuon`
+or `kda_moe_l_dmuon` with the same recipe arguments as the corresponding
+AdamW flavor. Install the pinned dMuon dependency with the KDA extra above.
+
+| Parameters | Update unit | Peak learning rate |
+| --- | --- | ---: |
+| Q, K, V, `forget_b`, `output_gate` | One Muon matrix per KDA head | 2e-3 |
+| Routed and shared expert gate/up/down projections | One Muon matrix per projection per expert | 2e-3 |
+| `forget_a`, `output_proj`, router gate | One Muon matrix per weight | 2e-3 |
+| Tied embedding and LM head, norms, `beta`, `A_log`, `dt_bias`, depthwise convolutions | FSDP AdamW | 4e-4 |
+
+For example, the S flavor splits a `[768, 768]` query weight into six
+`[128, 768]` matrices. dMuon applies eight `(3.4445, -4.7750, 2.0315)` and
+two `(2.0, -1.5, 0.5)` direct Newton-Schulz iterations to each matrix.
+Parameters and momentum use BF16. The reduction dtype defaults to FP32.
+The optimizer clips all gradients with one global L2 norm after accounting for
+the global token denominator and data-parallel ownership.
+
+The recipes support FSDP and HSDP with TP, EP, PP and CP set to one.
+dMuon captures the Newton-Schulz iterations once per local matrix batch
+shape and replays them by default. Gradient clipping, parameter updates
+and learning-rate scheduling use the standard training loop. The recipes
+use device-resident state and disable SPMD type checking. Checkpointing
+the dedicated matrices is currently unsupported.
+
+```bash
+NGPU=1 MODULE=torchtitan_recipes.models.kda_moe CONFIG=kda_moe_debugmodel_dmuon ./run_train.sh
+```
+
+### Four-GPU throughput recipes
+
+The four-L20D recipes use four-way FSDP, packed 2,048-token document
+segments and one microbatch per optimizer update. Select
+`kda_moe_s_dmuon`, `kda_moe_m_dmuon` or `kda_moe_l_dmuon`.
+
+```bash
+source .venv/bin/activate
+CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
+  MODULE=torchtitan_recipes.models.kda_moe_4xl20d CONFIG=kda_moe_s_dmuon \
+  ./run_train.sh --output-dir outputs/kda_moe_s_4xl20d
+```
+
+| Flavor | Tokens per rank | Tokens per update | Activation recomputation | Loss chunks | Four-GPU valid tokens/s | Peak GiB/GPU |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| S | 204,800 | 819,200 | Disabled | 16 | 574,508 | 252.48 |
+| M | 1,048,576 | 4,194,304 | Full | 32 | 334,844 | 183.09 |
+| L | 786,432 | 3,145,728 | Full | 32 | 195,109 | 193.44 |
+
+Each measurement used pretokenized FineWeb-Edu and 36 training updates with
+the production learning-rate schedule. Throughput counts valid labels across
+all four ranks over the last 31 updates, including data loading and optimizer
+work. Memory is peak PyTorch reserved memory across the four ranks.
+
+For a sweep across S, M and L at the same optimizer batch, call the base
+recipe with the following settings. Full activation recomputation is the
+base recipe's default. Each size updates every 3,145,728 tokens. This
+setting reached 552,839, 333,485 and 195,461 valid tokens/s for S, M and
+L respectively, using 94.74, 139.87 and 193.44 GiB/GPU. S and M ran
+24 updates and L ran 20, with the first five excluded from timing.
+
+```python
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan_recipes.models.kda_moe import kda_moe_s_dmuon
+
+
+def kda_s_four_gpu():
+    return kda_moe_s_dmuon(
+        parallelism=ParallelismConfig(data_parallel_shard_degree=4),
+        num_tokens_per_microbatch_per_dp_rank=786_432,
+        loss_num_chunks=16,
+    )
+```
+
+To keep the original 262,144-token optimizer batch, use four data shards,
+65,536 tokens per rank and disable activation recomputation. All three
+flavors fit that batch on four L20Ds.
+
+## Tests
+
+The CPU tests check the quantile-balancing hook, tied weights and dMuon matrix
+layouts. The two-GPU dMuon test compares the global gradient norm and each
+head's update against a dense reference. The cuDNN test checks finite gradients
+with seven odd-length documents and four repeated terminal offsets.
 
 ```bash
 .venv/bin/pytest -q torchtitan/experiments/kda_moe/tests/test_kda_moe.py

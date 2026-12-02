@@ -6,7 +6,9 @@
 
 """KDA MoE supervised-training recipes."""
 
+from collections.abc import Callable
 from functools import partial
+from typing import ParamSpec
 
 from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
 from torchtitan.components.data.text_datasets import DATASETS
@@ -17,7 +19,7 @@ from torchtitan.components.optim import (
     Optim,
     OptimizersContainer,
 )
-from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+from torchtitan.config import DebugConfig, derive, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.experiments.kda_moe import build_model_config
@@ -133,7 +135,6 @@ def _kda_moe(
                 else -1
             ),
             steps=steps if steps is not None else (10 if _debug else 10000),
-            # Token dispatch synchronizes with the host, including without EP.
             disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
@@ -174,3 +175,39 @@ def kda_moe_debugmodel(
         steps=steps,
         _debug=True,
     )
+
+
+_RecipeParams = ParamSpec("_RecipeParams")
+
+
+def _kda_moe_dmuon(
+    recipe: Callable[_RecipeParams, Trainer.Config],
+    /,
+    *args: _RecipeParams.args,
+    **kwargs: _RecipeParams.kwargs,
+) -> Trainer.Config:
+    from torchtitan.experiments.kda_moe.dmuon import (
+        DMuon,
+        DMuonContainer,
+        DMuonKDAMoEModel,
+        DMuonOptim,
+        DMuonTrainer,
+    )
+
+    config = recipe(*args, **kwargs)
+    return derive(
+        config,
+        DMuonTrainer.Config,
+        model=derive(config.model, DMuonKDAMoEModel.Config),
+        optim=derive(
+            config.optim,
+            DMuonOptim.Config,
+            optimizer=DMuonContainer.Config(optimizers=[DMuon.Config(pattern=r".*")]),
+        ),
+    )
+
+
+kda_moe_s_dmuon = partial(_kda_moe_dmuon, kda_moe_s)
+kda_moe_m_dmuon = partial(_kda_moe_dmuon, kda_moe_m)
+kda_moe_l_dmuon = partial(_kda_moe_dmuon, kda_moe_l)
+kda_moe_debugmodel_dmuon = partial(_kda_moe_dmuon, kda_moe_debugmodel)
