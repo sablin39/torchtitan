@@ -164,7 +164,9 @@ NGPU=1 MODULE=torchtitan_recipes.models.kda_moe CONFIG=kda_moe_debugmodel_dmuon 
 ### Four-GPU throughput recipes
 
 The four-L20D recipes use four-way FSDP, a 2,047-token document cap and
-one microbatch per optimizer update. Select
+3,145,728 tokens per optimizer update. S and M retain activations in their
+working dtypes and accumulate gradients over four and eight microbatches,
+respectively. Select
 `kda_moe_s_dmuon`, `kda_moe_m_dmuon` or `kda_moe_l_dmuon`.
 
 ```bash
@@ -174,11 +176,11 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
   ./run_train.sh --output-dir outputs/kda_moe_s_4xl20d
 ```
 
-| Flavor | Tokens per rank | Tokens per update | Activation recomputation | Loss chunks | Four-GPU valid tokens/s | Peak GiB/GPU |
-| --- | ---: | ---: | --- | ---: | ---: | ---: |
-| S | 204,800 | 819,200 | Disabled | 16 | 580,508 | 252.48 |
-| M | 1,048,576 | 4,194,304 | Full | 32 | 338,179 | 183.09 |
-| L | 786,432 | 3,145,728 | Full | 32 | 196,225 | 193.45 |
+| Flavor | Tokens per rank per microbatch | Microbatches per update | Activation recomputation | Loss chunks | Four-GPU valid tokens/s | B300 MFU | Peak GiB/GPU |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| S | 196,608 | 4 | Disabled | 16 | 677,184 | 18.43% | 245.70 |
+| M | 98,304 | 8 | Disabled | 16 | 381,526 | 20.71% | 222.93 |
+| L | 786,432 | 1 | Full | 32 | 196,225 | 18.91% | 193.45 |
 
 The four-GPU stress dataset samples next-token spans from FineWeb-Edu. It
 packs six variable odd-length spans into 4,096 valid positions. For example,
@@ -186,12 +188,15 @@ lengths of 1, 63, 65, 959, 961 and 2,047 yield cumulative offsets of 0, 1,
 64, 129, 1,088, 2,049 and 4,096. The actual cuDNN offsets were checked on
 every rank and update, including the repeated terminal entries.
 
-S ran 15 updates and M/L ran 12 with the production learning-rate schedule.
+Each preset ran 12 updates with the production learning-rate schedule.
 Throughput counts valid labels across all four ranks after the first five
 updates and includes data loading and optimizer work. Memory is peak PyTorch
-reserved memory across the four GPUs.
+reserved memory across the four GPUs. These recipes report MFU using the
+HGX B300 dense BF16 reference peak of 2.25 PFLOP/s per GPU. At this optimizer
+batch, disabling full block recomputation increased S and M throughput by
+20.0% and 13.5% over the full-recompute reference below.
 
-For a sweep at the same optimizer batch, use 786,432 tokens per rank, full
+For the full-recompute reference, use 786,432 tokens per rank, full
 activation recomputation and 16 loss chunks. Each update covers 3,145,728
 valid tokens. The native rates and measured fusion results are shown below.
 
@@ -212,7 +217,7 @@ To keep the original 262,144-token optimizer batch, use four data shards,
 65,536 tokens per rank and disable activation recomputation. All three
 flavors fit that batch on four L20Ds.
 
-### GPU time at the shared batch
+### GPU time with full block recomputation
 
 Nsight Systems traced rank zero on updates 7 and 8 of 12. Each rank packed
 1,152 live odd-length sequences per update, half beginning at odd offsets.
