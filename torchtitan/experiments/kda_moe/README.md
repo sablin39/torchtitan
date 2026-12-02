@@ -217,6 +217,37 @@ To keep the original 262,144-token optimizer batch, use four data shards,
 65,536 tokens per rank and disable activation recomputation. All three
 flavors fit that batch on four L20Ds.
 
+### Wall time at the recommended settings
+
+CUDA events on all four ranks measured three warmed optimizer updates at
+3,145,728 valid tokens each. The vocabulary head includes its backward pass.
+The decoder backward column excludes the time spent replaying checkpointed
+blocks. Input processing, trainer hooks and metrics account for the balance.
+
+| Model | Update | Decoder forward | Vocabulary head and loss | Block replay | Decoder backward | Clipping and optimizer |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S | 4.63 s | 1.29 s | 0.57 s | 0.00 s | 2.42 s | 0.28 s |
+| M | 8.34 s | 2.63 s | 0.75 s | 0.00 s | 4.42 s | 0.40 s |
+| L | 16.06 s | 3.67 s | 0.90 s | 3.39 s | 7.52 s | 0.54 s |
+
+On S, fusing the MoE score multiply and precision conversions increased
+throughput from 680,070 to 730,694 valid tokens/s (+7.4%). The benchmark
+kept the FP32 score-gradient reduction and deterministic expert scatter.
+M reached 390,185 valid tokens/s, 3.8% above two native runs pooled by
+elapsed time (375,787 tokens/s). Both models matched the native loss and
+gradient norm across all 12 updates. Separate
+rank-zero Nsight traces measured 85.7 ms of standalone FP32-to-BF16 kernels
+per native update and 2.9 ms with the fusion. Forward combine still spent
+160 ms in indexing and scatter after the fusion.
+
+KDA-S has 2,304 short-convolution channels. The pinned attention-gym
+input-gradient kernel uses a 512-channel tile, which requires exact
+divisibility to use its TMA path. A 256-channel tile increased S throughput
+to 716,286 tokens/s (+5.3%). It changed 12,003 of 452,984,832 BF16 input
+gradient values on a 196,608-token pack and changed the training gradient
+norm on the first update. The recommended presets use the upstream kernel
+defaults. [attention-gym kernel selection](https://github.com/meta-pytorch/attention-gym/blob/755691f3fe5da772a6e4023ea08bbb4db8173b49/attn_gym/linear/short_conv/cute.py#L2715)
+
 ### GPU time with full block recomputation
 
 Nsight Systems traced rank zero on updates 7 and 8 of 12. Each rank packed
