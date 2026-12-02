@@ -101,11 +101,11 @@ DECAY_BOUND = -0.6065306597126334
 
 
 class RWKV7Cache(Cache):
-    """Transformers linear-attention storage for RWKV7's three token histories."""
+    """Transformers storage for the attention and FFN token histories."""
 
     def __init__(self):
         super().__init__(
-            layer_class_to_replicate=partial(LinearAttentionLayer, number_of_states=3)
+            layer_class_to_replicate=partial(LinearAttentionLayer, number_of_states=2)
         )
         self._seen_tokens = 0
 
@@ -113,10 +113,10 @@ class RWKV7Cache(Cache):
     def is_compileable(self):
         return False
 
-    def update(self, *, recurrent_state, conv_state, ffn_state, v_first, layer_idx):
+    def update(self, *, recurrent_state, conv_state, ffn_state, layer_idx):
         while len(self.layers) <= layer_idx:
             self.layers.append(self.layer_class_to_replicate())
-        for state_idx, value in enumerate((conv_state, ffn_state, v_first)):
+        for state_idx, value in enumerate((conv_state, ffn_state)):
             self.update_conv_state(value.unsqueeze(-1), layer_idx, state_idx=state_idx)
         self.update_recurrent_state(recurrent_state, layer_idx)
 
@@ -212,8 +212,6 @@ class RWKV7Attention(nn.Module):
         if previous_state is not None:
             previous = previous_state.conv_states[0].squeeze(-1)
             recurrent_state = previous_state.recurrent_states[0]
-            if self.layer_idx != 0:
-                v_first = previous_state.conv_states[2].squeeze(-1).unsqueeze(1)
         delta, conv_state = token_shift_tilelang(
             hidden_states, cu_seqlens, cache=previous, output_cache=True
         )
@@ -284,11 +282,7 @@ class RWKV7Attention(nn.Module):
             self.g_norm.bias.view(self.num_heads, self.head_v_dim),
             self.g_norm.eps,
         ).view_as(hidden_states)
-        if cu_seqlens is None:
-            terminal_v_first = v_first[:, -1]
-        else:
-            terminal_v_first = v_first[0, (cu_seqlens[1:] - 1).long()]
-        return self.o_proj(output), conv_state, recurrent_state, v_first, terminal_v_first
+        return self.o_proj(output), conv_state, recurrent_state, v_first
 
 
 class RWKV7Block(GradientCheckpointingLayer):
@@ -319,7 +313,7 @@ class RWKV7Block(GradientCheckpointingLayer):
     ):
         residual = self.pre_norm(hidden_states) if self.layer_idx == 0 else hidden_states
         x = self.attn_norm(residual)
-        x, conv_state, recurrent_state, v_first, terminal_v_first = self.attn(
+        x, conv_state, recurrent_state, v_first = self.attn(
             x,
             past_key_values=past_key_values,
             v_first=v_first,
@@ -339,7 +333,6 @@ class RWKV7Block(GradientCheckpointingLayer):
                 recurrent_state=recurrent_state,
                 conv_state=conv_state,
                 ffn_state=ffn_state,
-                v_first=terminal_v_first,
                 layer_idx=self.layer_idx,
             )
         return residual + x, v_first
@@ -385,9 +378,14 @@ class RWKV7Model(RWKV7PreTrainedModel):
             raise ValueError("RWKV7 does not expose attention matrices")
         if past_key_values is not None and not isinstance(past_key_values, RWKV7Cache):
             raise ValueError("past_key_values must be an RWKV7Cache")
-        if past_key_values is not None and cu_seqlens is not None:
-            raise ValueError("Packed continuation is not supported; decode rectangular batches")
         use_cache = self.config.use_cache if use_cache is None else use_cache
+        if not use_cache:
+            past_key_values = None
+        elif past_key_values is not None and past_key_values.get_seq_length() > 0:
+            if cu_seqlens is not None:
+                raise ValueError(
+                    "Packed continuation is not supported; decode rectangular batches"
+                )
         return_dict = self.config.return_dict if return_dict is None else return_dict
         hidden_states = self.embeddings(input_ids) if inputs_embeds is None else inputs_embeds
         batch_size, query_length, hidden_size = hidden_states.shape
@@ -400,7 +398,7 @@ class RWKV7Model(RWKV7PreTrainedModel):
             hidden_states = hidden_states * attention_mask.unsqueeze(-1).to(hidden_states.dtype)
         previous_length = past_key_values.get_seq_length() if past_key_values is not None else 0
         indices = None
-        if past_key_values is None and cu_seqlens is None:
+        if previous_length == 0 and cu_seqlens is None:
             if attention_mask is None:
                 lengths = torch.full(
                     (batch_size,), query_length, dtype=torch.int32, device=hidden_states.device
@@ -464,18 +462,6 @@ class RWKV7ForCausalLM(RWKV7PreTrainedModel, GenerationMixin):
     @classmethod
     def _supports_default_dynamic_cache(cls):
         return False
-
-    def prepare_inputs_for_generation(
-        self, input_ids, cache=None, next_sequence_length=None, **kwargs
-    ):
-        if cache is None:
-            cache = RWKV7Cache()
-        return super().prepare_inputs_for_generation(
-            input_ids=input_ids,
-            cache=cache,
-            next_sequence_length=next_sequence_length,
-            **kwargs,
-        )
 
     def forward(
         self,

@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -12,6 +14,103 @@ from torchtitan.models.common.attention import create_varlen_metadata_for_docume
 from torchtitan.models.common.attention.linear_attention import LinearAttentionMetadata
 from torchtitan.models.rwkv7 import build_model_config
 from torchtitan.models.rwkv7.prologue import fused_prologue
+
+
+def _small_hf_model():
+    from scripts.checkpoint_conversion.convert_rwkv7_g1l_to_hf import (
+        CONFIGURATION_SOURCE,
+        MODELING_SOURCE,
+    )
+
+    namespace: dict[str, Any] = {"__name__": "rwkv7_hf_test"}
+    exec(CONFIGURATION_SOURCE, namespace)
+    exec(
+        MODELING_SOURCE.replace("from .configuration_rwkv7 import RWKV7Config", ""),
+        namespace,
+    )
+    config = namespace["RWKV7Config"](
+        hidden_size=128,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_heads=2,
+        decay_low_rank_dim=16,
+        gate_low_rank_dim=32,
+        a_low_rank_dim=16,
+        v_low_rank_dim=8,
+        vocab_size=256,
+        eos_token_id=255,
+        max_position_embeddings=64,
+    )
+    torch.manual_seed(42)
+    return namespace["RWKV7ForCausalLM"](config).cuda().to(torch.bfloat16).eval()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@torch.inference_mode()
+def test_hf_cached_generation_preserves_current_values_and_packing() -> None:
+    model = _small_hf_model()
+    input_ids = torch.tensor([[0, 0, 11, 12, 13], [21, 22, 23, 24, 25]], device="cuda")
+    attention_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], device="cuda")
+    packed = model(input_ids, attention_mask, use_cache=True)
+    empty = model(
+        input_ids, attention_mask, cache=type(packed.past_key_values)(), use_cache=True
+    )
+    torch.testing.assert_close(empty.logits, packed.logits, rtol=0, atol=0)
+
+    token = packed.logits[:, -1:].argmax(-1)
+    mask = torch.cat((attention_mask, torch.ones_like(token)), dim=1)
+    decoded = model(token, mask, cache=packed.past_key_values, use_cache=True)
+    for row, length in enumerate((3, 5)):
+        expected = model(
+            torch.cat((input_ids[row : row + 1, -length:], token[row : row + 1]), 1),
+            use_cache=False,
+        )
+        torch.testing.assert_close(
+            decoded.logits[row, 0], expected.logits[0, -1], atol=0.002, rtol=0.02
+        )
+    for layer in decoded.past_key_values.layers:
+        assert layer.number_of_states == 2
+        assert set(layer.conv_states) == {0, 1}
+        assert layer.recurrent_states[1] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_hf_uncached_generation_ignores_cache_history() -> None:
+    model = _small_hf_model()
+    input_ids = torch.tensor([[0, 0, 11, 12, 13], [21, 22, 23, 24, 25]], device="cuda")
+    attention_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], device="cuda")
+    cached = model.generate(
+        input_ids,
+        attention_mask=attention_mask,
+        max_new_tokens=3,
+        do_sample=False,
+        use_cache=True,
+        return_dict_in_generate=True,
+        output_logits=True,
+    )
+
+    class ForceCachedTokens:
+        def __call__(self, ids, scores):
+            step = ids.shape[1] - input_ids.shape[1]
+            if step >= len(cached.logits):
+                return scores
+            tokens = cached.logits[step].argmax(-1, keepdim=True)
+            return torch.full_like(scores, -torch.inf).scatter(1, tokens, 0.0)
+
+    uncached = model.generate(
+        input_ids,
+        attention_mask=attention_mask,
+        max_new_tokens=3,
+        do_sample=False,
+        use_cache=False,
+        return_dict_in_generate=True,
+        output_logits=True,
+        logits_processor=[ForceCachedTokens()],
+    )
+    torch.testing.assert_close(uncached.sequences, cached.sequences, rtol=0, atol=0)
+    for actual, expected in zip(uncached.logits, cached.logits, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
+    assert uncached.past_key_values is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")

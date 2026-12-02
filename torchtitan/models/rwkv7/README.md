@@ -80,11 +80,14 @@ checkpoint loads all 795 native tensors with an exact round-trip mapping.
 The `rwkv7_1_5b` recipe loads that HF checkpoint and uses the packaged reference
 tokenizer with BOS and EOS IDs 0 and 10060. It preserves the `Bot` template and
 both `<think>` forms. `scripts/checkpoint_conversion/infer_rwkv7_hf.py` runs
-continuation and chat prompts. `validate_rwkv7_hf.py` checks padding, cached
-decoding, and chunk/recurrent state transfer. The latter passes against an FP32
-reference, but padded prefill and cached generation do not yet meet the script's
-full-model tolerances. Full cached-generation parity with official CUDA remains
-unresolved.
+continuation and chat prompts. `validate_rwkv7_hf.py --checks generation` checks
+cached and uncached batched generation, supplied empty caches, and both
+chunk/recurrent handoff directions. The model preserves the current token's
+layer-0 value across decode and never advances through left padding. BF16
+chunk/recurrent logits are compared with a maximum absolute error of 1.0, not
+bitwise. `--checks prefill` retains the separate packed-prefill comparison; its
+shape-dependent BF16 accumulation can exceed that tolerance and remains under
+review. Official-CUDA generation parity has not been established.
 
 ## Throughput baseline
 

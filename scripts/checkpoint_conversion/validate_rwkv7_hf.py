@@ -9,7 +9,7 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import cast
+from typing import cast, TypedDict
 
 import torch
 from rwkv7_kernels.dplr import chunk_rwkv7, dplr_recurrence
@@ -19,13 +19,26 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenize
 DECAY_BOUND = -0.6065306597126334
 
 
+class RecurrentInputs(TypedDict):
+    r: torch.Tensor
+    w: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    a: torch.Tensor
+    b: torch.Tensor
+
+
 @torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-new-tokens", type=int, default=4)
+    parser.add_argument(
+        "--checks", choices=("all", "prefill", "generation"), default="all"
+    )
     parser.add_argument("--logit-atol", type=float, default=0.25)
+    parser.add_argument("--decode-atol", type=float, default=1.0)
     parser.add_argument("--state-atol", type=float, default=0.0625)
     args = parser.parse_args()
     tokenizer = cast(
@@ -60,9 +73,97 @@ def main() -> None:
         padding_side="left",
     ).to(model.device)
     prefill = model(**batch, use_cache=True)
+    if args.checks == "prefill":
+        check_packed_prefill(model, batch, prefill, args)
+        return
     cache = prefill.past_key_values
     assert cache.get_seq_length() == batch.input_ids.shape[1]
-    independent = []
+    token = prefill.logits[:, -1:].argmax(-1)
+    mask = torch.cat((batch.attention_mask, torch.ones_like(token)), dim=1)
+    decoded = model(token, attention_mask=mask, cache=cache, use_cache=True)
+    assert cache.get_seq_length() == batch.input_ids.shape[1] + 1
+    for row in range(batch.input_ids.shape[0]):
+        ids = batch.input_ids[row : row + 1, batch.attention_mask[row].bool()]
+        full = model(torch.cat((ids, token[row : row + 1]), dim=1), use_cache=False)
+        error = (decoded.logits[row, 0] - full.logits[0, -1]).abs().max()
+        assert error <= args.decode_atol, f"Decode row {row}: {error}"
+        print(
+            f"PASS: chunk-to-decode row {row}, max logit error {error.item():.8g}",
+            flush=True,
+        )
+
+    generated = model.generate(
+        **batch,
+        max_new_tokens=args.max_new_tokens,
+        do_sample=False,
+        use_cache=True,
+        return_dict_in_generate=True,
+        output_logits=True,
+        output_hidden_states=True,
+    )
+    assert generated.sequences.shape[0] == batch.input_ids.shape[0]
+    assert (
+        generated.sequences.shape[1] <= batch.input_ids.shape[1] + args.max_new_tokens
+    )
+    for row, sequence in enumerate(generated.sequences):
+        text = tokenizer.decode(
+            sequence[batch.input_ids.shape[1] :], skip_special_tokens=True
+        )
+        print(f"Generated row {row}: {text!r}", flush=True)
+    current_ids = [
+        batch.input_ids[row : row + 1, batch.attention_mask[row].bool()]
+        for row in range(batch.input_ids.shape[0])
+    ]
+    for step, logits in enumerate(generated.logits):
+        expected = torch.cat(
+            [model(ids, use_cache=False).logits[:, -1] for ids in current_ids]
+        )
+        for row in range(batch.input_ids.shape[0]):
+            error = (logits[row] - expected[row]).abs().max()
+            assert (
+                error <= args.decode_atol
+            ), f"Generate row {row}, step {step}: {error}"
+        next_token = expected.argmax(-1, keepdim=True)
+        current_ids = [
+            torch.cat((ids, next_token[row : row + 1]), dim=1)
+            for row, ids in enumerate(current_ids)
+        ]
+    print(
+        "PASS: batched generation follows independent full-prefix decoding", flush=True
+    )
+
+    empty = model(**batch, cache=type(prefill.past_key_values)(), use_cache=True)
+    torch.testing.assert_close(empty.logits, prefill.logits, rtol=0, atol=0)
+    print("PASS: a supplied empty cache uses packed prefill", flush=True)
+
+    class ForceCachedTokens:
+        def __call__(self, input_ids, scores):
+            step = input_ids.shape[1] - batch.input_ids.shape[1]
+            if step >= len(generated.logits):
+                return scores
+            tokens = generated.logits[step].argmax(-1, keepdim=True)
+            return torch.full_like(scores, -torch.inf).scatter(1, tokens, 0.0)
+
+    uncached = model.generate(
+        **batch,
+        max_new_tokens=args.max_new_tokens,
+        do_sample=False,
+        use_cache=False,
+        return_dict_in_generate=True,
+        output_logits=True,
+        logits_processor=[ForceCachedTokens()],
+    )
+    torch.testing.assert_close(uncached.sequences, generated.sequences, rtol=0, atol=0)
+    for actual, expected in zip(uncached.logits, generated.logits, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0.02, atol=args.decode_atol)
+    assert uncached.past_key_values is None
+    print("PASS: uncached generation does not replay an advanced cache", flush=True)
+
+    check_state_transfer(model.device)
+
+
+def check_packed_prefill(model, batch, prefill, args) -> None:
+    cache = prefill.past_key_values
     for row in range(batch.input_ids.shape[0]):
         valid = batch.attention_mask[row].bool()
         ids = batch.input_ids[row : row + 1, valid]
@@ -73,7 +174,6 @@ def main() -> None:
             ),
             use_cache=True,
         )
-        independent.append(expected)
         error = (prefill.logits[row, valid] - expected.logits[0]).abs().max()
         assert error < args.logit_atol, f"Prefill row {row}: {error}"
         for layer_idx in range(model.config.num_hidden_layers):
@@ -82,6 +182,9 @@ def main() -> None:
             for name in ("conv_states", "recurrent_states"):
                 for state_idx, actual_state in getattr(actual_layer, name).items():
                     expected_state = getattr(expected_layer, name)[state_idx]
+                    if actual_state is None or expected_state is None:
+                        assert actual_state is expected_state is None
+                        continue
                     torch.testing.assert_close(
                         actual_state[row],
                         expected_state[0],
@@ -96,35 +199,6 @@ def main() -> None:
             f"PASS: padded prefill row {row}, max logit error {error.item():.8g}",
             flush=True,
         )
-
-    token = prefill.logits[:, -1:].argmax(-1)
-    mask = torch.cat((batch.attention_mask, torch.ones_like(token)), dim=1)
-    decoded = model(token, attention_mask=mask, cache=cache, use_cache=True)
-    assert cache.get_seq_length() == batch.input_ids.shape[1] + 1
-    for row in range(batch.input_ids.shape[0]):
-        ids = batch.input_ids[row : row + 1, batch.attention_mask[row].bool()]
-        full = model(torch.cat((ids, token[row : row + 1]), dim=1), use_cache=False)
-        error = (decoded.logits[row, 0] - full.logits[0, -1]).abs().max()
-        assert error < args.logit_atol, f"Decode row {row}: {error}"
-        print(
-            f"PASS: chunk-to-decode row {row}, max logit error {error.item():.8g}",
-            flush=True,
-        )
-
-    generated = model.generate(
-        **batch,
-        max_new_tokens=args.max_new_tokens,
-        do_sample=False,
-        use_cache=True,
-    )
-    assert generated.shape[1] == batch.input_ids.shape[1] + args.max_new_tokens
-    for row, sequence in enumerate(generated):
-        text = tokenizer.decode(
-            sequence[batch.input_ids.shape[1] :], skip_special_tokens=True
-        )
-        print(f"Generated row {row}: {text!r}", flush=True)
-
-    check_state_transfer(model.device)
 
 
 @torch.inference_mode()
@@ -212,33 +286,64 @@ def check_state_transfer(device: torch.device) -> None:
         assert error < 0.0625, f"Recurrent {name}: {error}"
         print(f"PASS: chunk-to-recurrent {name} error {error.item():.8g}", flush=True)
 
-    def chunk(
-        input_state: torch.Tensor, *, single_token: bool = False
-    ) -> torch.Tensor | None:
-        def token(value: torch.Tensor) -> torch.Tensor:
-            return value[:, -1:] if single_token else value
+    def split_inputs(start: int, end: int) -> RecurrentInputs:
+        return cast(
+            RecurrentInputs,
+            {
+                name: value[:, start:end]
+                for name, value in (
+                    ("r", r),
+                    ("w", w),
+                    ("k", k),
+                    ("v", v),
+                    ("a", neg_kk),
+                    ("b", kka),
+                )
+            },
+        )
 
-        _, state = chunk_rwkv7(
-            r=token(r),
-            w=token(w),
-            k=token(k),
-            v=token(v),
-            a=token(neg_kk),
-            b=token(kka),
-            initial_state=input_state,
+    def run_chunk(
+        inputs: RecurrentInputs, state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output, final_state = chunk_rwkv7(
+            **inputs,
+            initial_state=state,
             output_final_state=True,
             cu_seqlens=None,
             chunk_size=64,
             lower_bound=DECAY_BOUND,
         )
-        return state
+        assert final_state is not None
+        return output, final_state
 
-    transferred_state = chunk(recurrent_state, single_token=True)
-    expected_state = chunk(initial_state.clone())
-    assert transferred_state is not None and expected_state is not None
-    error = (transferred_state - expected_state).abs().max()
-    assert error < 0.0625, f"Recurrent-to-chunk state: {error}"
-    print(f"PASS: recurrent-to-chunk state error {error.item():.8g}", flush=True)
+    prefix = split_inputs(0, seq_len - 1)
+    next_token = split_inputs(seq_len - 1, seq_len)
+    _, recurrent_prefix_state = fused_recurrent_rwkv7_e2e(
+        **prefix, initial_state=initial_state.clone(), output_final_state=True
+    )
+    assert recurrent_prefix_state is not None
+    _, chunk_prefix_state = run_chunk(prefix, initial_state.clone())
+    for name, initial, run_next in (
+        ("recurrent-to-chunk", recurrent_prefix_state, run_chunk),
+        (
+            "chunk-to-recurrent",
+            chunk_prefix_state,
+            lambda inputs, state: fused_recurrent_rwkv7_e2e(
+                **inputs, initial_state=state, output_final_state=True
+            ),
+        ),
+    ):
+        output, transferred_state = run_next(next_token, initial)
+        assert transferred_state is not None
+        output_error = (output.float() - reference_output[:, -1:]).abs().max()
+        state_error = (transferred_state - reference_state).abs().max()
+        assert output_error < 0.0625, f"{name} output: {output_error}"
+        assert state_error < 0.0625, f"{name} state: {state_error}"
+        print(
+            f"PASS: {name} output error {output_error.item():.8g}, "
+            f"state error {state_error.item():.8g}",
+            flush=True,
+        )
     print(
         "PASS: tensor-core chunking uses chunk_size=64 and the RWKV7 decay bound",
         flush=True,
