@@ -29,16 +29,35 @@ uses K3's quantile-balanced sigmoid router with normalized top-k scores, scale
 coefficient.
 
 Use `torchtitan.experiments.kda_moe.build_model_config(flavor,
-parallelism=..., seq_len=...)`. The default document segment length is 2,048;
-the supported maximum follows K3 at 262,144. TP must divide the KDA head count
-and shared expert width; EP must divide the expert count. The model registers
-the quantile balancing optimizer pre-hook.
+parallelism=..., seq_len=...)`. The default cap is 2,047 tokens per document
+segment. The supported maximum follows K3 at 262,144. TP must divide the KDA
+head count and shared expert width. EP must divide the expert count. The
+model registers the quantile balancing optimizer pre-hook.
 
-Training uses K3's full-BF16 `PrecisionConfig(dtype="bfloat16")`: BF16
-parameters, gradients, and optimizer states, with FP32 reductions and logits.
-Optimizer defaults follow the paper: AdamW betas 0.9/0.95, epsilon 1e-15,
+The AdamW defaults are betas 0.9/0.95, epsilon 1e-15,
 weight decay 0.1, learning rate 4e-4, 8,000 warmup steps, cosine decay, and
 minimum LR ratio 0.1.
+
+### Training and checkpoint precision
+
+Pure KDA and TorchTitan's Kimi K3 debug recipe both configure BF16 parameter
+storage and compute with FP32 FSDP reductions. The router returns FP32 scores.
+The grouped expert GEMMs take BF16 weights and inputs. SiTU-GLU evaluates in
+FP32 and returns BF16. The LM head produces BF16 logits and the chunked
+cross-entropy computes in FP32. [K3 debug recipe](../../../torchtitan_recipes/tests/models/kimi_k3.py)
+
+| Component | Pure KDA training | Moonshot Kimi K3 |
+| --- | --- | --- |
+| Routed experts | BF16 weights and GEMM inputs | From SFT onward, quantization-aware training uses MXFP4 weights and MXFP8 inputs. The release packs expert weights in groups of 32. |
+| Saved activations | The four-GPU presets retain or recompute activations. | In pretraining, most saved activations use blockwise FP8 storage with offload. |
+| KDA gate, convolutions and output norm | BF16 stored `A_log`, `dt_bias`, Q/K/V convolution weights and output-norm weight. cuDNN receives the two gate parameters in FP32. | The release stores all six tensors in FP32. |
+| Router and shared experts | BF16 projection weights, FP32 quantile bias | The sampled release shard stores the router and shared-expert weights in BF16 and its correction bias in FP32. |
+
+Moonshot documents the training policies in its technical report. The storage
+dtypes above were checked against the release config and the first two
+checkpoint shards. [Technical report](https://arxiv.org/html/2607.24653v2) ·
+[Release config](https://huggingface.co/moonshotai/Kimi-K3/blob/0352df43ab9ad7b90c37b473adbcdda2d4a7a66b/config.json) ·
+[Checkpoint tensor headers](https://huggingface.co/moonshotai/Kimi-K3/blob/0352df43ab9ad7b90c37b473adbcdda2d4a7a66b/model-00002-of-000096.safetensors)
 
 ## cuDNN and tokenizer setup
 
@@ -89,11 +108,12 @@ converted files only after validation succeeds.
 
 `torchtitan_recipes/models/kda_moe.py` provides S/M/L recipes using C4 and
 `assets/hf/Kimi-K3`, plus a debug recipe using bundled C4 test data and its
-tokenizer. The default is 32,768 tokens per rank. `seq_len` bounds document
-segments; `num_tokens_per_microbatch_per_dp_rank` independently controls the
-physical packed-row capacity. A host-specific Python recipe can replace the
-returned dataset or tokenizer path without proprietary paths or KDA-specific
-environment variables in this repository.
+tokenizer. The default packed row holds 32,768 tokens per rank. `seq_len`
+bounds individual document segments. An explicit
+`num_tokens_per_microbatch_per_dp_rank` sets the physical row capacity.
+Shorter documents keep their natural lengths. A host-specific Python recipe
+can replace the returned dataset or tokenizer path without proprietary paths
+or KDA-specific environment variables in this repository.
 
 ```bash
 source .venv/bin/activate
@@ -123,7 +143,10 @@ AdamW flavor. Install the pinned dMuon dependency with the KDA extra above.
 For example, the S flavor splits a `[768, 768]` query weight into six
 `[128, 768]` matrices. dMuon applies eight `(3.4445, -4.7750, 2.0315)` and
 two `(2.0, -1.5, 0.5)` direct Newton-Schulz iterations to each matrix.
-Parameters and momentum use BF16. The reduction dtype defaults to FP32.
+Dedicated weights and momentum use BF16. dMuon normalizes in FP32, runs its
+matrix iterations in FP16, and converts the result back to the input dtype.
+TorchTitan's K3 debug recipe uses FlexShard DistMuon's BF16 iterations.
+The reduction dtype defaults to FP32.
 The optimizer clips all gradients with one global L2 norm after accounting for
 the global token denominator and data-parallel ownership.
 
@@ -140,8 +163,8 @@ NGPU=1 MODULE=torchtitan_recipes.models.kda_moe CONFIG=kda_moe_debugmodel_dmuon 
 
 ### Four-GPU throughput recipes
 
-The four-L20D recipes use four-way FSDP, packed 2,048-token document
-segments and one microbatch per optimizer update. Select
+The four-L20D recipes use four-way FSDP, a 2,047-token document cap and
+one microbatch per optimizer update. Select
 `kda_moe_s_dmuon`, `kda_moe_m_dmuon` or `kda_moe_l_dmuon`.
 
 ```bash
@@ -153,21 +176,24 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
 
 | Flavor | Tokens per rank | Tokens per update | Activation recomputation | Loss chunks | Four-GPU valid tokens/s | Peak GiB/GPU |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
-| S | 204,800 | 819,200 | Disabled | 16 | 574,508 | 252.48 |
-| M | 1,048,576 | 4,194,304 | Full | 32 | 334,844 | 183.09 |
-| L | 786,432 | 3,145,728 | Full | 32 | 195,109 | 193.44 |
+| S | 204,800 | 819,200 | Disabled | 16 | 580,508 | 252.48 |
+| M | 1,048,576 | 4,194,304 | Full | 32 | 338,179 | 183.09 |
+| L | 786,432 | 3,145,728 | Full | 32 | 196,225 | 193.45 |
 
-Each measurement used pretokenized FineWeb-Edu and 36 training updates with
-the production learning-rate schedule. Throughput counts valid labels across
-all four ranks over the last 31 updates, including data loading and optimizer
-work. Memory is peak PyTorch reserved memory across the four ranks.
+The four-GPU stress dataset samples next-token spans from FineWeb-Edu. It
+packs six variable odd-length spans into 4,096 valid positions. For example,
+lengths of 1, 63, 65, 959, 961 and 2,047 yield cumulative offsets of 0, 1,
+64, 129, 1,088, 2,049 and 4,096. The actual cuDNN offsets were checked on
+every rank and update, including the repeated terminal entries.
 
-For a sweep across S, M and L at the same optimizer batch, call the base
-recipe with the following settings. Full activation recomputation is the
-base recipe's default. Each size updates every 3,145,728 tokens. This
-setting reached 552,839, 333,485 and 195,461 valid tokens/s for S, M and
-L respectively, using 94.74, 139.87 and 193.44 GiB/GPU. S and M ran
-24 updates and L ran 20, with the first five excluded from timing.
+S ran 15 updates and M/L ran 12 with the production learning-rate schedule.
+Throughput counts valid labels across all four ranks after the first five
+updates and includes data loading and optimizer work. Memory is peak PyTorch
+reserved memory across the four GPUs.
+
+For a sweep at the same optimizer batch, use 786,432 tokens per rank, full
+activation recomputation and 16 loss chunks. Each update covers 3,145,728
+valid tokens. The native rates and measured fusion results are shown below.
 
 ```python
 from torchtitan.config.parallelism import ParallelismConfig
@@ -186,12 +212,54 @@ To keep the original 262,144-token optimizer batch, use four data shards,
 65,536 tokens per rank and disable activation recomputation. All three
 flavors fit that batch on four L20Ds.
 
+### GPU time at the shared batch
+
+Nsight Systems traced rank zero on updates 7 and 8 of 12. Each rank packed
+1,152 live odd-length sequences per update, half beginning at odd offsets.
+The combine columns sum kernel time in forward and recomputation. Device
+activity includes kernels, copies and native dMuon graph replay.
+
+| Flavor | Update time | Device active | Combine FP32 multiply | Combine cast to BF16 | dMuon graph |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S | 5.64 s | 97.4% | 359 ms | 83 ms | 196 ms |
+| M | 9.41 s | 97.9% | 656 ms | 143 ms | 285 ms |
+| L | 16.17 s | 98.5% | 1043 ms | 219 ms | 398 ms |
+
+On S, each of the 40 combines per update materializes a 9 GiB FP32 product
+before writing its BF16 result. Saving the KDA recurrence activations raised
+reserved memory from 94.74 to 244.88 GiB/GPU. Throughput changed from
+564,224 to 575,132 valid tokens/s.
+
+A benchmark fused the FP32 score multiply and BF16 store in forward and in the
+expert-output gradient. It retained the existing FP32 score-gradient reduction
+and deterministic scatter. Each pair used the same token data, document
+offsets, optimizer batch and schedule.
+
+| Flavor | Updates | Native valid tokens/s | Fused valid tokens/s | Gain | Peak reserved GiB/GPU, native / fused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S | 15 | 564,224 | 609,761 | 8.1% | 94.74 / 91.37 |
+| M | 12 | 336,123 | 368,685 | 9.7% | 139.87 / 135.37 |
+| L | 12 | 196,290 | 213,797 | 8.9% | 193.45 / 187.82 |
+
+Full-precision logged loss and gradient norm matched bit-for-bit in all
+39 paired updates and in a separate 12-update deterministic S comparison.
+The published recipes use the native combine. The measured next optimization
+is to integrate the fusion into the local expert dispatcher.
+
 ## Tests
 
 The CPU tests check the quantile-balancing hook, tied weights and dMuon matrix
 layouts. The two-GPU dMuon test compares the global gradient norm and each
-head's update against a dense reference. The cuDNN test checks finite gradients
-with seven odd-length documents and four repeated terminal offsets.
+head's update against a dense reference. The cuDNN test packs eleven odd-length
+documents, applies loss to the 2,047-token document at an odd start offset,
+and checks that input gradients are zero in both neighboring regions. The
+packed metadata includes four repeated terminal offsets.
+
+In a separate cuDNN comparison, changing the surrounding documents preserved
+the selected document's outputs bit-for-bit. Running each document separately
+gave a maximum BF16 forward difference of 0.000244 with the training default.
+The cuDNN `batch_invariant=True` diagnostic matched all 1,024,768 output
+elements exactly. The five per-token input gradients matched under the default.
 
 ```bash
 .venv/bin/pytest -q torchtitan/experiments/kda_moe/tests/test_kda_moe.py
