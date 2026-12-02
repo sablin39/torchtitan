@@ -360,7 +360,7 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
 ) -> KDAMoEModel.Config:
-    context_len = 2048 if seq_len is None else seq_len
+    context_len = 2047 if seq_len is None else seq_len
     if not 1 <= context_len <= 262144:
         raise ValueError(
             f"KDA MoE supports seq_len from 1 through 262144, got {context_len}."

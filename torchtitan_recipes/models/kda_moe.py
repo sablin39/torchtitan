@@ -28,7 +28,7 @@ from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
 
 
-_DEFAULT_SEQ_LEN = 2048
+_DEFAULT_PACKED_TOKENS_PER_SEQUENCE = 2048
 _DEFAULT_SEQS_PER_MICROBATCH = 16
 
 
@@ -40,7 +40,7 @@ def _document_capacity(num_tokens_per_microbatch_per_dp_rank: int) -> int:
 def _kda_moe(
     flavor: str,
     *,
-    seq_len: int = _DEFAULT_SEQ_LEN,
+    seq_len: int | None = None,
     microbatch_seq_multiplier: int = _DEFAULT_SEQS_PER_MICROBATCH,
     num_tokens_per_microbatch_per_dp_rank: int | None = None,
     max_num_documents: int | None = None,
@@ -53,7 +53,8 @@ def _kda_moe(
     """Build one recipe with an independently tunable local token budget.
 
     Production flavors default to eight-rank FSDP without expert parallelism.
-    Sixteen 2048-token segments per rank give 262144 tokens per optimizer step.
+    The default document cap is 2047. A packed row holds 32768 tokens per
+    rank, giving 262144 tokens per eight-rank optimizer step.
     EP4 is available through ``parallelism`` but is slower on the eight-L20D host.
     ``max_num_documents`` defaults to 96 document segments per 32768 local
     tokens; increasing it avoids early row closure for unusually short
@@ -77,8 +78,11 @@ def _kda_moe(
             or microbatch_seq_multiplier <= 0
         ):
             raise ValueError("microbatch_seq_multiplier must be a positive integer")
+        tokens_per_sequence = (
+            _DEFAULT_PACKED_TOKENS_PER_SEQUENCE if seq_len is None else seq_len
+        )
         num_tokens_per_microbatch_per_dp_rank = (
-            microbatch_seq_multiplier * model_config.max_context_length
+            microbatch_seq_multiplier * tokens_per_sequence
         )
     elif num_tokens_per_microbatch_per_dp_rank <= 0:
         raise ValueError("num_tokens_per_microbatch_per_dp_rank must be greater than 0")
@@ -155,7 +159,7 @@ kda_moe_l = partial(_kda_moe, "L")
 
 
 def kda_moe_debugmodel(
-    seq_len: int = _DEFAULT_SEQ_LEN,
+    seq_len: int | None = None,
     *,
     microbatch_seq_multiplier: int = 1,
     num_tokens_per_microbatch_per_dp_rank: int | None = None,

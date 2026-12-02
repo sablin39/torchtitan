@@ -6,6 +6,7 @@
 
 import importlib.util
 import unittest
+from itertools import accumulate
 
 import pytest
 import torch
@@ -232,46 +233,46 @@ class TestDMuonGlobalUpdate(DTensorTestBase):
 )
 def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
     torch.manual_seed(42)
-    config = build_model_config(
-        "debugmodel", seq_len=257, parallelism=ParallelismConfig()
-    )
+    config = build_model_config("debugmodel", parallelism=ParallelismConfig())
     with torch.device("meta"):
         model = config.build()
     model.to(torch.bfloat16)
     model.to_empty(device="cuda")
     model.init_states()
     model.train()
-    lengths = (1, 3, 5, 17, 31, 63, 257)
+    lengths = (1, 3, 31, 63, 65, 127, 129, 255, 257, 2047, 1025)
     positions = torch.cat(
         [torch.arange(length, device="cuda", dtype=torch.int32) for length in lengths]
     )
-    metadata = model._get_attention_metadata(positions, max_num_documents=11)
+    metadata = model._get_attention_metadata(
+        positions, max_num_documents=len(lengths) + 4
+    )
     assert len(metadata) == 1
     linear_metadata = next(iter(metadata.values()))
     assert isinstance(linear_metadata, LinearAttentionMetadata)
     assert linear_metadata.varlen is not None
-    assert linear_metadata.varlen.cu_seq_q.tolist() == [
-        0,
-        1,
-        4,
-        9,
-        26,
-        57,
-        120,
-        377,
-        377,
-        377,
-        377,
-        377,
-    ]
+    expected_offsets = list(accumulate(lengths, initial=0))
+    assert (
+        linear_metadata.varlen.cu_seq_q.tolist()
+        == expected_offsets + [expected_offsets[-1]] * 4
+    )
     tokens = torch.randint(
         config.vocab_size, (sum(lengths),), device="cuda", dtype=torch.long
     )
 
-    logits = model(tokens, positions, metadata)
+    embeddings = model.tok_embeddings(tokens)
+    embeddings.retain_grad()
+    logits = model.forward_embeddings(embeddings, positions, metadata)
+    # Isolate the 2047-token document, which starts at an odd offset.
+    start, stop = expected_offsets[-3:-1]
     torch.nn.functional.cross_entropy(
-        logits.float(), torch.randint_like(tokens, config.vocab_size)
+        logits[start:stop].float(),
+        torch.randint_like(tokens[start:stop], config.vocab_size),
     ).backward()
+    assert embeddings.grad is not None
+    assert embeddings.grad[:start].count_nonzero() == 0
+    assert embeddings.grad[start:stop].count_nonzero() > 0
+    assert embeddings.grad[stop:].count_nonzero() == 0
 
     for name, parameter in model.named_parameters():
         assert parameter.grad is not None, name
