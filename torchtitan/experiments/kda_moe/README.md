@@ -80,10 +80,13 @@ uv pip install -r .ci/docker/requirements-kda-moe-cudnn.txt
 uv pip install -e '.[kda-moe-cudnn]'
 ```
 
-The existing packed BF16 Attention Gym convolution is retained because
-cuDNN's separate packed convolution API rejects the active-prefix and
-repeated-offset metadata used here. No `nn.Conv1d` call or alternate recurrence
-is used.
+The BF16 Attention Gym convolution and the cuDNN KDA recurrence both consume
+the loader's original `cu_seqlens` on every microbatch. Each rank can pack
+different numbers of documents with different boundaries. With a cap, the
+loader repeats the physical endpoint in unused metadata slots. For six tokens
+and four slots, lengths 1 and 5 give `[0, 1, 6, 6, 6]`. The next six tokens
+can have lengths 1, 1, 1 and 3, giving `[0, 1, 2, 3, 6]`. Both kernels use
+these boundaries directly. An uncapped loader can emit exact-length vectors.
 
 The official K3 assets provide a slow TikToken tokenizer rather than the
 `tokenizer.json` required by TorchTitan. The converted tokenizer and source
@@ -167,6 +170,61 @@ NGPU=1 MODULE=torchtitan_recipes.models.kda_moe CONFIG=kda_moe_debugmodel_dmuon 
 
 ### Four-GPU throughput recipes
 
+Use the `_throughput` presets for untied BF16 training on four SM103 GPUs.
+They use four FSDP shards and per-head dMuon with its own Newton-Schulz graph.
+Each step includes 3,145,728 valid predictions. All three presets retain the
+activations and reduce both ordinary and dedicated gradients on the last
+microbatch. The local MoE dispatcher reuses a single routing permutation, and
+the fused SiTU-GLU evaluates the gate in FP32. S also combines the Q/K/V
+projection, streams the chunked vocabulary loss with QuACK, and broadcasts
+updated dMuon matrices in one buffer per layer and owner.
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
+  MODULE=torchtitan_recipes.models.kda_moe_4xl20d CONFIG=kda_moe_s_dmuon_throughput \
+  ./run_train.sh --output-dir outputs/kda_moe_s_throughput
+```
+
+| Preset | Packed tokens per rank | Microbatches per update | Loss chunks | Conv input-gradient tile | Four-GPU valid tokens/s | B300 MFU | Peak reserved GiB/GPU |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `kda_moe_s_dmuon_throughput` | 196,608 | 4 | 16 | 256 channels | 914,292 | 24.88% | 252.38 |
+| `kda_moe_m_dmuon_throughput` | 98,304 | 8 | 16 | Upstream default | 459,698 | 24.95% | 224.92 |
+| `kda_moe_l_dmuon_throughput` | 65,536 | 12 | 32 | 256 channels | 257,866 | 24.85% | 245.99 |
+
+These untied-model runs used variable odd-length segments up to 2,047 tokens.
+Rates count valid labels across complete four-GPU optimizer updates. Timing
+excludes the first five of 20 updates on S and 12 on M and L. The devices
+were L20Ds. MFU uses the B300 dense BF16 peak of 2.25 PFLOP/s per device.
+
+On KDA-S, a four-GPU comparison varied the number of real documents from 348
+to 414 per 196,608-token pack. Released cuDNN Frost requires strictly
+increasing offsets. Compacting them rebuilt 21 to 23 exact-shape training
+plans per rank in 20 updates and yielded 655,344 valid tokens/s. Keeping a
+fixed capacity with a convolution-only zero tail yielded 910,502. Two runs
+using Attention Gym's public 256-channel configuration handled the original
+offsets at 910,078 and 916,429 with identical logged loss and gradient norm.
+A local change to the cuDNN frontend accepted repeated terminal
+offsets directly and reached 937,390 in one run. The forward result, input
+gradient and filter gradient matched compact Frost bit for bit on the full S
+shape and the odd-length edge cases.
+[cuDNN causal convolution](https://docs.nvidia.com/cudnn/latest/operations/CausalConv1d/causal_conv1d)
+
+With 96 real documents per rank on L, the released fixed-capacity Frost
+candidate reached 260,944 valid tokens/s and the public Attention Gym tile
+reached 257,866. The varying-document-count training comparison used S.
+
+The base and throughput recipes have the same parameter names, shapes, and
+dMuon matrix layouts. Several throughput kernels change floating-point
+accumulation order. The dedicated optimizer checkpoint limitation described
+above applies to both sets of recipes.
+
+A separate 100-update KDA-S validation used seed 42, 13,107,200 training
+labels, and 1,048,576 held-out labels from disjoint FineWeb-Edu articles per
+evaluation. The throughput recipe finished at 5.982042 cross-entropy and the
+untied base model at 5.981964.
+
+### Base recipes and historical measurements
+
 The four-L20D recipes use four-way FSDP, a 2,047-token document cap and
 3,145,728 tokens per optimizer update. S and M retain activations in their
 working dtypes and accumulate gradients over four and eight microbatches,
@@ -224,7 +282,7 @@ To keep the original 262,144-token optimizer batch, use four data shards,
 65,536 tokens per rank and disable activation recomputation. All three
 flavors fit that batch on four L20Ds.
 
-### Wall time at the recommended settings
+### Wall time at the base settings
 
 CUDA events on all four ranks measured three warmed optimizer updates at
 3,145,728 valid tokens each. The vocabulary head includes its backward pass.
@@ -252,7 +310,7 @@ input-gradient kernel uses a 512-channel tile, which requires exact
 divisibility to use its TMA path. A 256-channel tile increased S throughput
 to 716,286 tokens/s (+5.3%). It changed 12,003 of 452,984,832 BF16 input
 gradient values on a 196,608-token pack and changed the training gradient
-norm on the first update. The recommended presets use the upstream kernel
+norm on the first update. The base presets use the upstream kernel
 defaults. [attention-gym kernel selection](https://github.com/meta-pytorch/attention-gym/blob/755691f3fe5da772a6e4023ea08bbb4db8173b49/attn_gym/linear/short_conv/cute.py#L2715)
 
 ### GPU time with full block recomputation
@@ -286,18 +344,21 @@ offsets, optimizer batch and schedule.
 
 Full-precision logged loss and gradient norm matched bit-for-bit in all
 39 paired updates and in a separate 12-update deterministic S comparison.
-The published recipes use the native combine. The measured next optimization
-is to integrate the fusion into the local expert dispatcher.
+The base recipes use the native combine. The throughput dispatcher incorporates
+the score multiply into its ordered BF16 sum.
 
 ## Tests
 
 The CPU tests check the quantile-balancing hook, independent vocabulary updates
 and model-state round trips, and dMuon matrix layouts. The two-GPU dMuon test
-compares the global gradient norm and each
-head's update against a dense reference. The cuDNN test packs eleven odd-length
-documents, applies loss to the 2,047-token document at an odd start offset,
-and checks that input gradients are zero in both neighboring regions. The
-packed metadata includes four repeated terminal offsets.
+compares the global gradient norm and each head's update against a dense
+reference. The convolution tests pack eleven odd-length
+documents, apply loss to the 2,047-token document at an odd start offset,
+and check that input gradients are zero in both neighboring regions. The
+packed metadata includes repeated terminal offsets. The throughput case includes
+a seven-token physical padding segment and checks new boundaries after merging
+three real documents at the same capacity. It also runs a shorter, uncapped pack
+through the same model and checks the gradient across the newly merged boundary.
 
 In a separate cuDNN comparison, changing the surrounding documents preserved
 the selected document's outputs bit-for-bit. Running each document separately

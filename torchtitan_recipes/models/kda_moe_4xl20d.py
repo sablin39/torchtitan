@@ -62,3 +62,24 @@ def kda_moe_l_dmuon() -> Trainer.Config:
     return _four_gpu_dmuon(
         kda_moe.kda_moe_l_dmuon, tokens_per_rank=786_432, loss_num_chunks=32
     )
+
+
+def kda_moe_s_dmuon_throughput() -> Trainer.Config:
+    from torchtitan.experiments.kda_moe.throughput import four_gpu_throughput
+
+    return four_gpu_throughput(kda_moe_s_dmuon(), flavor="S")
+
+
+def kda_moe_m_dmuon_throughput() -> Trainer.Config:
+    from torchtitan.experiments.kda_moe.throughput import four_gpu_throughput
+
+    return four_gpu_throughput(kda_moe_m_dmuon(), flavor="M")
+
+
+def kda_moe_l_dmuon_throughput() -> Trainer.Config:
+    from torchtitan.experiments.kda_moe.throughput import four_gpu_throughput
+
+    config = _four_gpu_dmuon(
+        kda_moe.kda_moe_l_dmuon, tokens_per_rank=65_536, loss_num_chunks=32
+    )
+    return four_gpu_throughput(config, flavor="L")

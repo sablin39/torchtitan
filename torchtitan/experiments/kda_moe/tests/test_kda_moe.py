@@ -16,6 +16,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 
 from torchtitan.components.optim import AdamW, OptimizersContainer
+from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.kda_moe import build_model_config
 from torchtitan.experiments.kda_moe.model import KDAMoEModel, QuantileBalancedMoE
@@ -260,9 +261,21 @@ class TestDMuonGlobalUpdate(DTensorTestBase):
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="cuDNN KDA requires the frontend and an SM100/SM103 GPU",
 )
-def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
+@pytest.mark.parametrize("throughput", [False, True], ids=["base", "throughput"])
+def test_ragged_packed_forward_backward_has_finite_gradients(throughput) -> None:
     torch.manual_seed(42)
     config = build_model_config("debugmodel", parallelism=ParallelismConfig())
+    if throughput:
+        from torchtitan.experiments.kda_moe.local_attention import (
+            LocalQKVProjectionKDA,
+            PackedShortConvKDA,
+        )
+
+        for layer in config.layers:
+            layer.attention.inner_attention = derive(
+                layer.attention.inner_attention, PackedShortConvKDA.Config
+            )
+            layer.attention = derive(layer.attention, LocalQKVProjectionKDA.Config)
     with torch.device("meta"):
         model = config.build()
     model.to(torch.bfloat16)
@@ -273,20 +286,30 @@ def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
     positions = torch.cat(
         [torch.arange(length, device="cuda", dtype=torch.int32) for length in lengths]
     )
+    padding_mask = None
+    expected_offsets = list(accumulate(lengths, initial=0))
+    physical_offsets = expected_offsets
+    if throughput:
+        positions = torch.cat(
+            (positions, torch.arange(7, device="cuda", dtype=torch.int32))
+        )
+        padding_mask = torch.arange(positions.numel(), device="cuda") >= sum(lengths)
+        physical_offsets = [*expected_offsets, positions.numel()]
     metadata = model._get_attention_metadata(
-        positions, max_num_documents=len(lengths) + 4
+        positions, padding_mask=padding_mask, max_num_documents=len(lengths) + 4
     )
     assert len(metadata) == 1
     linear_metadata = next(iter(metadata.values()))
     assert isinstance(linear_metadata, LinearAttentionMetadata)
     assert linear_metadata.varlen is not None
-    expected_offsets = list(accumulate(lengths, initial=0))
-    assert (
-        linear_metadata.varlen.cu_seq_q.tolist()
-        == expected_offsets + [expected_offsets[-1]] * 4
+    recurrent_offsets = linear_metadata.varlen.cu_seq_q.tolist()
+    assert recurrent_offsets[: len(physical_offsets)] == physical_offsets
+    empty_slots = recurrent_offsets[len(physical_offsets) :]
+    assert len(empty_slots) >= 4 and all(
+        end == positions.numel() for end in empty_slots
     )
     tokens = torch.randint(
-        config.vocab_size, (sum(lengths),), device="cuda", dtype=torch.long
+        config.vocab_size, (positions.numel(),), device="cuda", dtype=torch.long
     )
 
     embeddings = model.tok_embeddings(tokens)
@@ -312,3 +335,31 @@ def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
             layer.feed_forward.router.quantile_balancer.required_bias_histogram_EB
         )
         assert torch.count_nonzero(histogram) > 0
+
+    if throughput:
+        # Merging the first three documents lets token 1 see token 0 in the next pack.
+        merged_positions = positions.clone()
+        merged_positions[: expected_offsets[3]] = torch.arange(
+            expected_offsets[3], device=positions.device, dtype=positions.dtype
+        )
+        merged_metadata = model._get_attention_metadata(
+            merged_positions,
+            padding_mask=padding_mask,
+            max_num_documents=len(lengths) + 4,
+        )
+        (merged,) = merged_metadata.values()
+        merged_ends = [0, *physical_offsets[3:]]
+        assert merged.varlen.cu_seq_q.shape == linear_metadata.varlen.cu_seq_q.shape
+        assert merged.varlen.cu_seq_q[: len(merged_ends)].tolist() == merged_ends
+        real_tokens = expected_offsets[-1]
+        exact_positions = merged_positions[:real_tokens]
+        exact_metadata = model._get_attention_metadata(exact_positions)
+        (exact,) = exact_metadata.values()
+        assert exact.varlen.cu_seq_q.tolist() == [0, *expected_offsets[3:]]
+        exact_embeddings = embeddings[:real_tokens].detach().requires_grad_()
+        exact_logits = model.forward_embeddings(
+            exact_embeddings, exact_positions, exact_metadata
+        )
+        (grad,) = torch.autograd.grad(exact_logits[1, 0], exact_embeddings)
+        assert grad[0].count_nonzero() > 0
+        assert grad[2:].count_nonzero() == 0
