@@ -277,7 +277,7 @@ class DMuonTrainer(Trainer):
                     "optim.enable_accelerator_graph=False."
                 )
             if self.precision.dtype != "bfloat16":
-                raise ValueError("KDA dMuon requires full-BF16 precision.")
+                raise ValueError("KDA dMuon requires BF16 parameter storage.")
             if self.debug.spmd_typechecking:
                 raise ValueError(
                     "dMuon communication buffers do not carry SPMD type annotations. "

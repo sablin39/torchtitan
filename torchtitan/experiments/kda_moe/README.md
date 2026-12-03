@@ -44,16 +44,17 @@ minimum LR ratio 0.1.
 
 ### Training and checkpoint precision
 
-Pure KDA and TorchTitan's Kimi K3 debug recipe both configure BF16 parameter
-storage and compute with FP32 FSDP reductions. The router returns FP32 scores.
-The grouped expert GEMMs take BF16 weights and inputs. SiTU-GLU evaluates in
-FP32 and returns BF16. The LM head produces BF16 logits and the chunked
-cross-entropy computes in FP32. [K3 debug recipe](../../../torchtitan_recipes/tests/models/kimi_k3.py)
+The base pure KDA recipes and TorchTitan's Kimi K3 debug recipe use BF16
+projection and expert GEMMs. The KDA throughput presets use MXFP8 GEMMs
+with BF16 parameters and FP32 gradient reductions. Both produce FP32
+router scores and BF16 logits. SiTU-GLU evaluates in FP32 and rounds to
+BF16 before the throughput path quantizes its result.
+[K3 debug recipe](../../../torchtitan_recipes/tests/models/kimi_k3.py)
 
 | Component | Pure KDA training | Moonshot Kimi K3 |
 | --- | --- | --- |
-| Routed experts | BF16 weights and GEMM inputs | From SFT onward, quantization-aware training uses MXFP4 weights and MXFP8 inputs. The release packs expert weights in groups of 32. |
-| Saved activations | The four-GPU presets retain or recompute activations. | In pretraining, most saved activations use blockwise FP8 storage with offload. |
+| Routed experts | BF16 parameters. The throughput presets use MXFP8 operands for forward, input gradients and weight gradients. | From SFT onward, quantization-aware training uses MXFP4 weights and MXFP8 inputs. The release packs expert weights in groups of 32. |
+| Saved activations | The throughput presets save columnwise MXFP8 operands for expert weight gradients and selected linears. Recurrence state uses the cuDNN training format. | In pretraining, most saved activations use blockwise FP8 storage with offload. |
 | KDA gate, convolutions and output norm | BF16 stored `A_log`, `dt_bias`, Q/K/V convolution weights and output-norm weight. cuDNN receives the two gate parameters in FP32. | The release stores all six tensors in FP32. |
 | Router and shared experts | BF16 projection weights, FP32 quantile bias | The sampled release shard stores the router and shared-expert weights in BF16 and its correction bias in FP32. |
 
@@ -110,6 +111,30 @@ python -m torchtitan.experiments.kda_moe.prepare_tokenizer \
 The converter refuses to overwrite an existing destination. It validates five
 strings in a temporary directory, prints the result, and publishes the
 converted files only after validation succeeds.
+
+### Frost backward schedule
+
+The experiment includes an optional patch for cuDNN frontend v1.33.0 on
+Blackwell. The producer publishes the K decay/inverse and Q decay tiles
+before copying raw Q/K to tensor memory for the gradient warps. The raw
+shared-memory stage is released after the copy completes. Packed offsets
+are still supplied on each call.
+
+To use it, run these commands from the TorchTitan checkout in a dedicated
+KDA training shell. The preparation script checks the installed version
+and kernel source digest, then applies the patch to a private package copy.
+
+```bash
+kda_frost_dir="$PWD/outputs/kda-frost-v1.33.0"
+python torchtitan/experiments/kda_moe/prepare_frost_overlay.py "$kda_frost_dir"
+export PYTHONPATH="$kda_frost_dir${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+On SM103, the median duration of the complete BF16 recurrence backward
+went from 4.392 to 4.363 ms for S, 2.911 to 2.894 ms for M, and 2.435
+to 2.421 ms for L. Each comparison used ten alternating pairs of runs
+with three different odd-length packings at the recipe's token count.
+The outputs and all seven input gradients matched bitwise.
 
 ## Training
 
@@ -170,14 +195,39 @@ NGPU=1 MODULE=torchtitan_recipes.models.kda_moe CONFIG=kda_moe_debugmodel_dmuon 
 
 ### Four-GPU throughput recipes
 
-Use the `_throughput` presets for untied BF16 training on four SM103 GPUs.
-They use four FSDP shards and per-head dMuon with its own Newton-Schulz graph.
-Each step includes 3,145,728 valid predictions. All three presets retain the
-activations and reduce both ordinary and dedicated gradients on the last
-microbatch. The local MoE dispatcher reuses a single routing permutation, and
-the fused SiTU-GLU evaluates the gate in FP32. S also combines the Q/K/V
-projection, streams the chunked vocabulary loss with QuACK, and broadcasts
-updated dMuon matrices in one buffer per layer and owner.
+The `_throughput` presets train the untied model on SM103 GPUs. They default
+to four data shards and 3,145,728 predictions per optimizer update. Per-head
+dMuon uses its own Newton-Schulz graph. Each owner publishes a BF16 buffer
+once per layer during an accumulated update. Later microbatches restore
+the nonowner slices locally. Both dMuon and ordinary FSDP reduce gradients
+on the final microbatch.
+
+Q, K, V, both forget projections, the output gate and output projection,
+both shared and routed expert projections, and the LM head use E4M3
+operands with E8M0 scales. Expert groups are padded independently to 128
+rows. Padding has zero input and gradient, and the saved token permutation
+restores the original expert reduction order. The beta projection has
+only 6, 8 or 10 outputs. It uses BF16, while the router retains its
+precision-split backward and FP32 scores. S streams the chunked vocabulary
+loss with QuACK. The convolution and cuDNN recurrence receive BF16 inputs.
+
+The measured CUDA 13.2 environment used PyTorch 2.16.0.dev20261123,
+TorchAO 0.19.0.dev20261103, CuTe DSL 4.8.0 and TVM FFI 0.1.12.
+The throughput presets require TorchAO's dual-orientation CuTe activation
+quantizer and 32-by-32 weight quantizer. The shared and routed MLPs save
+the columnwise operands needed by weight-gradient GEMMs. Their clipped
+SiTU runs separately. On the full S shared expert, forward and backward
+took 5.535 ms with the separate SiTU and 6.460 ms with a single Triton
+kernel for SiTU and both quantization orientations.
+
+The metric `mfu/b300_mixed_model(%)` divides ideal model compute time by
+measured wall time. It uses the HGX B300 dense peak of 4.5 PFLOP/s for
+MXFP8 GEMMs and 2.25 PFLOP/s for the remaining logical work. The allocation
+comes from the built model and its active top-k expert FLOP estimator.
+`mfu/b300_bf16_equivalent(%)` provides a fixed denominator for comparisons
+with older runs. Both metrics include the wall time spent on data movement,
+online casts, padding, optimizer work and communication.
+[NVIDIA HGX specifications](https://www.nvidia.com/en-us/data-center/hgx/)
 
 ```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
@@ -185,7 +235,9 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
   ./run_train.sh --output-dir outputs/kda_moe_s_throughput
 ```
 
-| Preset | Packed tokens per rank | Microbatches per update | Loss chunks | Conv input-gradient tile | Four-GPU valid tokens/s | B300 MFU | Peak reserved GiB/GPU |
+The following four-GPU measurements use the earlier BF16 compute path.
+
+| Preset | Packed tokens per rank | Microbatches per update | Loss chunks | Conv input-gradient tile | Four-GPU valid tokens/s | BF16-reference MFU | Peak reserved GiB/GPU |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
 | `kda_moe_s_dmuon_throughput` | 196,608 | 4 | 16 | 256 channels | 914,292 | 24.88% | 252.38 |
 | `kda_moe_m_dmuon_throughput` | 98,304 | 8 | 16 | Upstream default | 459,698 | 24.95% | 224.92 |
@@ -195,6 +247,26 @@ These untied-model runs used variable odd-length segments up to 2,047 tokens.
 Rates count valid labels across complete four-GPU optimizer updates. Timing
 excludes the first five of 20 updates on S and 12 on M and L. The devices
 were L20Ds. MFU uses the B300 dense BF16 peak of 2.25 PFLOP/s per device.
+
+The current MXFP8 presets project Q, K, V, the output gate and the first
+forget projection in one GEMM. The stored weights and per-head dMuon
+layouts remain independent. A two-GPU run on physical L20Ds used the
+optional Frost overlay, two FSDP shards, 3,145,728 valid labels per update
+and changing odd-length FineWeb-Edu documents. Rates use updates 6 through
+12 and include the optimizer.
+
+| Flavor | Packed tokens per rank | Microbatches per update | Five separate MXFP8 projections, valid tokens/s | Joint MXFP8 projection, valid tokens/s | B300 mixed MFU | Peak reserved GiB/GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S | 196,608 | 8 | 448,031 | 468,951 | 12.99% | 231.39 |
+| M | 98,304 | 16 | 244,373 | 278,974 | 15.37% | 214.35 |
+| L | 65,536 | 24 | 134,034 | 154,198 | 15.05% | 244.55 |
+
+Raising M to 131,072 packed tokens per rank with 12 microbatches and
+the same optimizer batch exhausted both 267.69 GiB devices during forward.
+The matched S BF16 control reached 463,944 valid tokens/s. On a separate
+100-update KDA-S convergence run with 6,553,600 training labels and 262,144
+held-out labels per evaluation, BF16 finished at 6.200574 cross-entropy and
+the joint MXFP8 recipe finished at 6.200949.
 
 On KDA-S, a four-GPU comparison varied the number of real documents from 348
 to 414 per 196,608-token pack. Released cuDNN Frost requires strictly
@@ -218,7 +290,7 @@ dMuon matrix layouts. Several throughput kernels change floating-point
 accumulation order. The dedicated optimizer checkpoint limitation described
 above applies to both sets of recipes.
 
-A separate 100-update KDA-S validation used seed 42, 13,107,200 training
+A separate 100-update BF16 KDA-S validation used seed 42, 13,107,200 training
 labels, and 1,048,576 held-out labels from disjoint FineWeb-Edu articles per
 evaluation. The throughput recipe finished at 5.982042 cross-entropy and the
 untied base model at 5.981964.

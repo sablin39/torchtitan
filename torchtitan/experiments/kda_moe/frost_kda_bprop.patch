@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+--- a/cudnn/linear_attention/frost/kernel/kda_bprop_f16.py
++++ b/cudnn/linear_attention/frost/kernel/kda_bprop_f16.py
+@@ -1920,33 +1920,7 @@
+             bars.mb_decay_scale_ready[decay_stage].arrive()
+
+-            # ---- raw Q/K: SMEM -> TMEM ring (channel-major) --------------------------
++            # CG0 writes the per-row norms into this same ring before publishing K.
+             qk_raw_stage = chunk_serial % cfg.tmem_qk_raw_stages
+             bars.mb_qk_raw_done[qk_raw_stage].wait(((chunk_serial // cfg.tmem_qk_raw_stages) + 1) % 2)
+-            raw_seg = channel_dim // 64
+-            raw_dim = channel_dim - raw_seg * 64
+-            q_raw_words = cutlass.Array(cutlass.Int32, cfg.b_t // 2, alignment=16)
+-            k_raw_words = cutlass.Array(cutlass.Int32, cfg.b_t // 2, alignment=16)
+-            for t2 in cutlass.range_constexpr(cfg.b_t // 2):
+-                t0 = 2 * t2
+-                ridx0 = raw_seg * (cfg.b_t * 64) + t0 * 64 + swizzle_xor_128b(t0, raw_dim, elem_bytes=2)
+-                ridx1 = raw_seg * (cfg.b_t * 64) + (t0 + 1) * 64 + swizzle_xor_128b(t0 + 1, raw_dim, elem_bytes=2)
+-                q0 = (sQ_ptr + ridx0).load().bitcast(cutlass.Uint16)
+-                q1 = (sQ_ptr + ridx1).load().bitcast(cutlass.Uint16)
+-                k0 = (sK_ptr + ridx0).load().bitcast(cutlass.Uint16)
+-                k1 = (sK_ptr + ridx1).load().bitcast(cutlass.Uint16)
+-                q_raw_words[t2] = pack_u16x2(q0, q1)
+-                k_raw_words[t2] = pack_u16x2(k0, k1)
+-            nvvm.tcgen05_st(
+-                "32x32b",
+-                nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_qraw_input_offset + qk_raw_stage * (cfg.b_t // 2)), cutlass.Int8),
+-                q_raw_words[0 : (cfg.b_t // 2)],
+-            )
+-            nvvm.tcgen05_st(
+-                "32x32b",
+-                nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_kraw_input_offset + qk_raw_stage * (cfg.b_t // 2)), cutlass.Int8),
+-                k_raw_words[0 : (cfg.b_t // 2)],
+-            )
+-            nvvm.tcgen05_wait("store")
+-            bars.mb_qk_raw_ready[qk_raw_stage].arrive()
+
+             nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+@@ -2035,7 +2009,4 @@
+                 store_steep_keys(cfg, raw_k_regs, k_inv_norm, inverse_g_regs, steep_bits, decay_row, lane_in_row_group, keys + decay_stage * cfg.b_t * cfg.d_k)
+             nvvm.fence_proxy("async.shared", space="cta")
+-            # a steep tile's correction still reads the raw stage: it arrives after the Q decay store instead
+-            if steep_any == 0:
+-                bars.mb_raw_done[raw_stage].arrive()
+
+             for dim_half in cutlass.range_constexpr(dk_halves):
+@@ -2135,6 +2106,34 @@
+             nvvm.fence_proxy("async.shared", space="cta")
+             bars.mb_q_decay_ready[decay_stage].arrive()
+-            if steep_any != 0:
+-                bars.mb_raw_done[raw_stage].arrive()
++
++            # CG2 waits on the raw snapshot separately. Publish the matrix operands
++            # first, then keep the raw SMEM slot until both TMEM stores complete.
++            raw_seg = channel_dim // 64
++            raw_dim = channel_dim - raw_seg * 64
++            q_raw_words = cutlass.Array(cutlass.Int32, cfg.b_t // 2, alignment=16)
++            k_raw_words = cutlass.Array(cutlass.Int32, cfg.b_t // 2, alignment=16)
++            for t2 in cutlass.range_constexpr(cfg.b_t // 2):
++                t0 = 2 * t2
++                ridx0 = raw_seg * (cfg.b_t * 64) + t0 * 64 + swizzle_xor_128b(t0, raw_dim, elem_bytes=2)
++                ridx1 = raw_seg * (cfg.b_t * 64) + (t0 + 1) * 64 + swizzle_xor_128b(t0 + 1, raw_dim, elem_bytes=2)
++                q0 = (sQ_ptr + ridx0).load().bitcast(cutlass.Uint16)
++                q1 = (sQ_ptr + ridx1).load().bitcast(cutlass.Uint16)
++                k0 = (sK_ptr + ridx0).load().bitcast(cutlass.Uint16)
++                k1 = (sK_ptr + ridx1).load().bitcast(cutlass.Uint16)
++                q_raw_words[t2] = pack_u16x2(q0, q1)
++                k_raw_words[t2] = pack_u16x2(k0, k1)
++            nvvm.tcgen05_st(
++                "32x32b",
++                nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_qraw_input_offset + qk_raw_stage * (cfg.b_t // 2)), cutlass.Int8),
++                q_raw_words[0 : (cfg.b_t // 2)],
++            )
++            nvvm.tcgen05_st(
++                "32x32b",
++                nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_kraw_input_offset + qk_raw_stage * (cfg.b_t // 2)), cutlass.Int8),
++                k_raw_words[0 : (cfg.b_t // 2)],
++            )
++            nvvm.tcgen05_wait("store")
++            bars.mb_qk_raw_ready[qk_raw_stage].arrive()
++            bars.mb_raw_done[raw_stage].arrive()
+
+             # ---- state copy: SMEM -> TMEM f16 ----------------------------------------

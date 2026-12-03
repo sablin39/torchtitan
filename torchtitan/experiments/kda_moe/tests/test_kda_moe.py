@@ -153,6 +153,75 @@ def test_dmuon_per_head_and_per_expert_matrix_policy() -> None:
     assert seen == set(expected_matrices)
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("dmuon") is None,
+    reason="DMuon is an optional KDA optimizer dependency",
+)
+def test_accumulation_restores_owner_buckets_and_expires_publications(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from torchtitan.experiments.kda_moe.throughput import (
+        AccumulatingDMuonEngine,
+        OwnerBucketedDMuonModel,
+    )
+    from torchtitan.training_engine import TrainingEngine
+
+    with torch.device("meta"):
+        config = build_model_config("debugmodel", parallelism=ParallelismConfig())
+        model = derive(config, OwnerBucketedDMuonModel.Config).build()
+    native = torch.empty(4, dtype=torch.bfloat16)
+    matrices = Mock(
+        broadcast_runs=[(native, 0, 2, (0, 0)), (native, 2, 2, (1, 0))],
+        packed_buffers={"weight": native},
+    )
+    expected = torch.arange(4, dtype=native.dtype)
+    buckets, publications = [], []
+
+    def broadcast(buffer, *, src, group):
+        publications.append(src)
+        if src == 0:
+            assert torch.equal(buffer, expected[:2])
+        else:
+            buffer.copy_(expected[2:])
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    monkeypatch.setattr(
+        torch.distributed, "_coalescing_manager", lambda **_: nullcontext()
+    )
+
+    def unshard():
+        # dMuon allocates fresh native storage and fills the slices owned locally.
+        native.fill_(float("nan"))
+        native[:2].copy_(expected[:2])
+        model._broadcast_owner_buckets(
+            matrices, buckets, None, {(0, 0): 0, (1, 0): 1}, native.device
+        )
+        assert torch.equal(native, expected)
+
+    def run_microbatches(self, microbatches, loss_counts):
+        for microbatch in microbatches:
+            microbatch()
+
+    def interrupt():
+        raise RuntimeError("interrupted")
+
+    engine = AccumulatingDMuonEngine.__new__(AccumulatingDMuonEngine)
+    engine.model_parts = [model]
+    monkeypatch.setattr(TrainingEngine, "_forward_backward_body", run_microbatches)
+    for _ in range(3):
+        engine._forward_backward_body([unshard, unshard], 1)
+        expected.add_(4)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        engine._forward_backward_body([unshard, interrupt], 1)
+    expected.add_(4)
+    unshard()
+    expected.add_(4)
+    unshard()
+    assert publications == [0, 1] * 6
+
+
 @pytest.mark.multi_gpu
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2 and importlib.util.find_spec("dmuon"),
@@ -266,16 +335,15 @@ def test_ragged_packed_forward_backward_has_finite_gradients(throughput) -> None
     torch.manual_seed(42)
     config = build_model_config("debugmodel", parallelism=ParallelismConfig())
     if throughput:
-        from torchtitan.experiments.kda_moe.local_attention import (
-            LocalQKVProjectionKDA,
-            PackedShortConvKDA,
-        )
+        pytest.importorskip("dmuon")
+        from torchtitan_recipes.models.kda_moe import kda_moe_debugmodel_dmuon
 
-        for layer in config.layers:
-            layer.attention.inner_attention = derive(
-                layer.attention.inner_attention, PackedShortConvKDA.Config
-            )
-            layer.attention = derive(layer.attention, LocalQKVProjectionKDA.Config)
+        from torchtitan.experiments.kda_moe.throughput import four_gpu_throughput
+
+        recipe = kda_moe_debugmodel_dmuon(
+            parallelism=ParallelismConfig(data_parallel_shard_degree=2)
+        )
+        config = four_gpu_throughput(recipe, flavor="S").model
     with torch.device("meta"):
         model = config.build()
     model.to(torch.bfloat16)
@@ -313,6 +381,14 @@ def test_ragged_packed_forward_backward_has_finite_gradients(throughput) -> None
     )
 
     embeddings = model.tok_embeddings(tokens)
+    if throughput:
+        # All five projections share the token input. A swapped output slice
+        # changes attention even though its shape and gradients remain valid.
+        attention = model.layers["0"].attention
+        with torch.no_grad():
+            packed = attention(embeddings, linear_metadata).float()
+            separate = KDA.forward(attention, embeddings, linear_metadata).float()
+            assert (packed - separate).norm() <= 0.01 * separate.norm()
     embeddings.retain_grad()
     logits = model.forward_embeddings(embeddings, positions, metadata)
     # Isolate the 2047-token document, which starts at an odd offset.
