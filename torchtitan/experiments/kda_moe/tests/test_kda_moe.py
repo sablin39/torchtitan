@@ -42,7 +42,6 @@ def test_quantile_balancing_optimizer_hook() -> None:
     model = config.build()
     model.init_states()
     assert isinstance(model, KDAMoEModel)
-    assert model.tok_embeddings.weight is model.lm_head.weight
     assert isinstance(model.layers["0"], Qwen35TransformerBlock)
     moes = [layer.feed_forward for layer in model.layers.values()]
     for moe in moes:
@@ -79,6 +78,36 @@ def test_quantile_balancing_optimizer_hook() -> None:
             == 0
         )
         assert torch.count_nonzero(moe.router.tokens_per_expert_E) == 0
+
+
+def test_vocabulary_weights_update_and_roundtrip_independently(tmp_path) -> None:
+    config = build_model_config("debugmodel", parallelism=ParallelismConfig())
+    model = config.build()
+    model.init_states()
+    embedding = model.tok_embeddings.weight
+    head = model.lm_head.weight
+    assert embedding.data_ptr() != head.data_ptr()
+    unused_row = embedding[0].detach().clone()
+    input_row = embedding[1].detach().clone()
+    output_row = head[0].detach().clone()
+    logits = model.lm_head(model.tok_embeddings(torch.tensor([1, 2])))
+    torch.nn.functional.cross_entropy(logits, torch.tensor([0, 0])).backward()
+    torch.optim.SGD([embedding, head], lr=0.1).step()
+    torch.testing.assert_close(embedding[0], unused_row, rtol=0, atol=0)
+    assert not torch.equal(embedding[1], input_row)
+    assert not torch.equal(head[0], output_row)
+
+    path = tmp_path / "model.pt"
+    torch.save(model.state_dict(), path)
+    restored = config.build()
+    restored.load_state_dict(torch.load(path, weights_only=True))
+    assert (
+        restored.tok_embeddings.weight.data_ptr() != restored.lm_head.weight.data_ptr()
+    )
+    torch.testing.assert_close(
+        restored.tok_embeddings.weight, embedding, rtol=0, atol=0
+    )
+    torch.testing.assert_close(restored.lm_head.weight, head, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

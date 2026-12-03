@@ -292,15 +292,14 @@ def _kda_moe_config(
         for _ in range(num_layers)
     ]
 
-    # Tied weights share lm_head's initializer, matching other tied decoders.
     return KDAMoEModel.Config(
         max_context_length=max_context_length,
         dim=dim,
         vocab_size=vocab_size,
-        enable_weight_tying=True,
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
+            param_init={"weight": nn.init.normal_},
             sharding_config=token_embedding_sharding_config(enable_sp=enable_sp),
         ),
         layers=layers,

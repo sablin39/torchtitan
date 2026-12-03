@@ -10,10 +10,10 @@ residuals.
 
 | Flavor | Model dim | Layers | KDA heads | Vocabulary | Experts / top-k | Expert hidden | Shared hidden | Total / active parameters |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `debugmodel` | 256 | 3 | 2 | 2,048 | 8 / 2 | 128 | 512 | - |
-| `S` | 768 | 20 | 6 | 163,840 | 60 / 4 | 384 | 3,072 | 1.393B / 402M |
-| `M` | 1,024 | 26 | 8 | 163,840 | 60 / 4 | 512 | 4,096 | 3.094B / 804M |
-| `L` | 1,280 | 32 | 10 | 163,840 | 60 / 4 | 640 | 5,120 | 5.834B / 1.430B |
+| `debugmodel` | 256 | 3 | 2 | 2,048 | 8 / 2 | 128 | 512 | 5.79M / 4.02M |
+| `S` | 768 | 20 | 6 | 163,840 | 60 / 4 | 384 | 3,072 | 1.519B / 528M |
+| `M` | 1,024 | 26 | 8 | 163,840 | 60 / 4 | 512 | 4,096 | 3.262B / 972M |
+| `L` | 1,280 | 32 | 10 | 163,840 | 60 / 4 | 640 | 5,120 | 6.043B / 1.639B |
 
 The paper's S/M/L model widths and depths are preserved. Its dense-equivalent
 FFN widths are 3,072/4,096/5,120. The shared expert replaces four `g=8`
@@ -22,8 +22,12 @@ Parameter totals differ from MobileMoE because KDA has different projections
 and the vocabulary follows K3 rather than Llama 3.
 
 KDA uses head width 128, convolution width 4, and projection width equal to the
-model width. K3's RMSNorm, SiTU-GLU (`beta=4`, `linear_beta=25`), initialization,
-tied embeddings, and 163,840-token vocabulary are retained. Every routed MoE
+model width. The model uses K3's RMSNorm, SiTU-GLU (`beta=4`, `linear_beta=25`)
+and 163,840-token vocabulary. The input embedding and output projection train
+independently. The embedding uses a unit normal initialization. The head uses a
+normal initialization with standard deviation `model_dim**-0.5`, truncated at
+three standard deviations. The MFU estimator counts the output matrix multiply
+and excludes the input lookup. Every routed MoE
 uses K3's quantile-balanced sigmoid router with normalized top-k scores, scale
 1, 1,000 bins, and a persistent quantile bias. There is no sign-based balance
 coefficient.
@@ -138,7 +142,7 @@ AdamW flavor. Install the pinned dMuon dependency with the KDA extra above.
 | Q, K, V, `forget_b`, `output_gate` | One Muon matrix per KDA head | 2e-3 |
 | Routed and shared expert gate/up/down projections | One Muon matrix per projection per expert | 2e-3 |
 | `forget_a`, `output_proj`, router gate | One Muon matrix per weight | 2e-3 |
-| Tied embedding and LM head, norms, `beta`, `A_log`, `dt_bias`, depthwise convolutions | FSDP AdamW | 4e-4 |
+| Input embedding, LM head, norms, `beta`, `A_log`, `dt_bias`, depthwise convolutions | FSDP AdamW | 4e-4 |
 
 For example, the S flavor splits a `[768, 768]` query weight into six
 `[128, 768]` matrices. dMuon applies eight `(3.4445, -4.7750, 2.0315)` and
@@ -175,6 +179,9 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
   MODULE=torchtitan_recipes.models.kda_moe_4xl20d CONFIG=kda_moe_s_dmuon \
   ./run_train.sh --output-dir outputs/kda_moe_s_4xl20d
 ```
+
+The historical measurements below used a tied vocabulary. Untying the two
+matrices adds AdamW state and gradient communication for the embedding.
 
 | Flavor | Tokens per rank per microbatch | Microbatches per update | Activation recomputation | Loss chunks | Four-GPU valid tokens/s | B300 MFU | Peak GiB/GPU |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
@@ -284,8 +291,9 @@ is to integrate the fusion into the local expert dispatcher.
 
 ## Tests
 
-The CPU tests check the quantile-balancing hook, tied weights and dMuon matrix
-layouts. The two-GPU dMuon test compares the global gradient norm and each
+The CPU tests check the quantile-balancing hook, independent vocabulary updates
+and model-state round trips, and dMuon matrix layouts. The two-GPU dMuon test
+compares the global gradient norm and each
 head's update against a dense reference. The cuDNN test packs eleven odd-length
 documents, applies loss to the 2,047-token document at an odd start offset,
 and checks that input gradients are zero in both neighboring regions. The
