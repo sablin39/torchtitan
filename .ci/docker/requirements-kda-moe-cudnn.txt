@@ -1,3 +1,2 @@
-nvidia-cudnn-frontend @ git+https://github.com/NVIDIA/cudnn-frontend.git@v1.33.0
+apache-tvm-ffi>=0.1.12
 dmuon @ git+https://github.com/X-Square-Robot/dmuon.git@4f962084cda3dd79e395ff7a1f4bc169a0692a62
-quack-kernels==0.6.5

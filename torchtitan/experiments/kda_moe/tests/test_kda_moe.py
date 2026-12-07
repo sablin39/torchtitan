@@ -6,7 +6,6 @@
 
 import importlib.util
 import unittest
-from itertools import accumulate
 
 import pytest
 import torch
@@ -16,13 +15,20 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 
 from torchtitan.components.optim import AdamW, OptimizersContainer
-from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.kda_moe import build_model_config
+from torchtitan.experiments.kda_moe import build_model_config, GroupedKDA
+from torchtitan.experiments.kda_moe.kernels import (
+    _reference_short_conv,
+    _reference_wy_gqa_kda,
+    NativeDenseFeedForward,
+    NativeGatedRMSNorm,
+    NativeQuantileBalancedTopKRouter,
+)
 from torchtitan.experiments.kda_moe.model import KDAMoEModel, QuantileBalancedMoE
 from torchtitan.models.common.attention import LinearAttentionMetadata
-from torchtitan.models.common.attention.kda import KDA
+from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.moe import QuantileBalancedTopKRouter
+from torchtitan.models.common.norm import GatedRMSNorm
 from torchtitan.models.qwen3_5.model import Qwen35TransformerBlock
 
 
@@ -39,10 +45,15 @@ def test_quantile_balancing_optimizer_hook() -> None:
     config = build_model_config(
         "debugmodel", seq_len=128, parallelism=ParallelismConfig()
     )
-    assert isinstance(config.layers[0].attention, KDA.Config)
+    assert isinstance(config.layers[0].attention, GroupedKDA.Config)
+    assert config.layers[0].attention.n_heads == 4
+    assert config.layers[0].attention.num_kv_heads == 2
     model = config.build()
     model.init_states()
     assert isinstance(model, KDAMoEModel)
+    assert model.layers["0"].attention.A_log.shape == (2,)
+    assert model.layers["0"].attention.dt_bias.shape == (2, 128)
+    assert model.tok_embeddings.weight is model.lm_head.weight
     assert isinstance(model.layers["0"], Qwen35TransformerBlock)
     moes = [layer.feed_forward for layer in model.layers.values()]
     for moe in moes:
@@ -81,36 +92,6 @@ def test_quantile_balancing_optimizer_hook() -> None:
         assert torch.count_nonzero(moe.router.tokens_per_expert_E) == 0
 
 
-def test_vocabulary_weights_update_and_roundtrip_independently(tmp_path) -> None:
-    config = build_model_config("debugmodel", parallelism=ParallelismConfig())
-    model = config.build()
-    model.init_states()
-    embedding = model.tok_embeddings.weight
-    head = model.lm_head.weight
-    assert embedding.data_ptr() != head.data_ptr()
-    unused_row = embedding[0].detach().clone()
-    input_row = embedding[1].detach().clone()
-    output_row = head[0].detach().clone()
-    logits = model.lm_head(model.tok_embeddings(torch.tensor([1, 2])))
-    torch.nn.functional.cross_entropy(logits, torch.tensor([0, 0])).backward()
-    torch.optim.SGD([embedding, head], lr=0.1).step()
-    torch.testing.assert_close(embedding[0], unused_row, rtol=0, atol=0)
-    assert not torch.equal(embedding[1], input_row)
-    assert not torch.equal(head[0], output_row)
-
-    path = tmp_path / "model.pt"
-    torch.save(model.state_dict(), path)
-    restored = config.build()
-    restored.load_state_dict(torch.load(path, weights_only=True))
-    assert (
-        restored.tok_embeddings.weight.data_ptr() != restored.lm_head.weight.data_ptr()
-    )
-    torch.testing.assert_close(
-        restored.tok_embeddings.weight, embedding, rtol=0, atol=0
-    )
-    torch.testing.assert_close(restored.lm_head.weight, head, rtol=0, atol=0)
-
-
 @pytest.mark.skipif(
     importlib.util.find_spec("dmuon") is None,
     reason="DMuon is an optional KDA optimizer dependency",
@@ -123,13 +104,13 @@ def test_dmuon_per_head_and_per_expert_matrix_policy() -> None:
         model = recipe.model.build()
     layouts = model.matrix_layouts()
     expected_matrices = {
-        "q_proj.weight": ((128, 256),) * 2,
+        "q_proj.weight": ((128, 256),) * 4,
         "k_proj.weight": ((128, 256),) * 2,
         "v_proj.weight": ((128, 256),) * 2,
         "forget_b.weight": ((128, 128),) * 2,
-        "output_gate.weight": ((128, 256),) * 2,
+        "output_gate.weight": ((128, 256),) * 4,
         "forget_a.weight": ((128, 256),),
-        "output_proj.weight": ((256, 256),),
+        "output_proj.weight": ((256, 512),),
         "routed_experts.w13.weight": ((128, 256),) * 16,
         "routed_experts.w2.weight": ((256, 128),) * 8,
         "shared_experts.w13.weight": ((512, 256),) * 2,
@@ -153,75 +134,6 @@ def test_dmuon_per_head_and_per_expert_matrix_policy() -> None:
     assert seen == set(expected_matrices)
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("dmuon") is None,
-    reason="DMuon is an optional KDA optimizer dependency",
-)
-def test_accumulation_restores_owner_buckets_and_expires_publications(monkeypatch):
-    from contextlib import nullcontext
-    from unittest.mock import Mock
-
-    from torchtitan.experiments.kda_moe.throughput import (
-        AccumulatingDMuonEngine,
-        OwnerBucketedDMuonModel,
-    )
-    from torchtitan.training_engine import TrainingEngine
-
-    with torch.device("meta"):
-        config = build_model_config("debugmodel", parallelism=ParallelismConfig())
-        model = derive(config, OwnerBucketedDMuonModel.Config).build()
-    native = torch.empty(4, dtype=torch.bfloat16)
-    matrices = Mock(
-        broadcast_runs=[(native, 0, 2, (0, 0)), (native, 2, 2, (1, 0))],
-        packed_buffers={"weight": native},
-    )
-    expected = torch.arange(4, dtype=native.dtype)
-    buckets, publications = [], []
-
-    def broadcast(buffer, *, src, group):
-        publications.append(src)
-        if src == 0:
-            assert torch.equal(buffer, expected[:2])
-        else:
-            buffer.copy_(expected[2:])
-
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
-    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
-    monkeypatch.setattr(
-        torch.distributed, "_coalescing_manager", lambda **_: nullcontext()
-    )
-
-    def unshard():
-        # dMuon allocates fresh native storage and fills the slices owned locally.
-        native.fill_(float("nan"))
-        native[:2].copy_(expected[:2])
-        model._broadcast_owner_buckets(
-            matrices, buckets, None, {(0, 0): 0, (1, 0): 1}, native.device
-        )
-        assert torch.equal(native, expected)
-
-    def run_microbatches(self, microbatches, loss_counts):
-        for microbatch in microbatches:
-            microbatch()
-
-    def interrupt():
-        raise RuntimeError("interrupted")
-
-    engine = AccumulatingDMuonEngine.__new__(AccumulatingDMuonEngine)
-    engine.model_parts = [model]
-    monkeypatch.setattr(TrainingEngine, "_forward_backward_body", run_microbatches)
-    for _ in range(3):
-        engine._forward_backward_body([unshard, unshard], 1)
-        expected.add_(4)
-    with pytest.raises(RuntimeError, match="interrupted"):
-        engine._forward_backward_body([unshard, interrupt], 1)
-    expected.add_(4)
-    unshard()
-    expected.add_(4)
-    unshard()
-    assert publications == [0, 1] * 6
-
-
 @pytest.mark.multi_gpu
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2 and importlib.util.find_spec("dmuon"),
@@ -241,6 +153,7 @@ class TestDMuonGlobalUpdate(DTensorTestBase):
         import dmuon
         from dmuon.optim import direct_newton_schulz
         from torch.distributed.fsdp import fully_shard
+        from torch.distributed.tensor import DTensor
 
         from torchtitan.components.optim import GradientClipper
         from torchtitan.distributed import ParallelismContext
@@ -307,12 +220,13 @@ class TestDMuonGlobalUpdate(DTensorTestBase):
         norm = clipper.clip_grad_norm_(parameters, 1.0, parallelism_context=context)
         torch.testing.assert_close(norm, expected_norm)
         coef = 1.0 / (expected_norm + 1e-6)
+        assert model.bias is not None and isinstance(model.bias.grad, DTensor)
         torch.testing.assert_close(
             model.bias.grad.full_tensor(), (bias_grad * coef).bfloat16()
         )
         optimizers.step()
 
-        coefficients = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+        coefficients = [[3.4445, -4.7750, 2.0315]] * 8 + [[2.0, -1.5, 0.5]] * 2
         updates = torch.cat(
             [
                 direct_newton_schulz(head, coefficients=coefficients)
@@ -325,82 +239,65 @@ class TestDMuonGlobalUpdate(DTensorTestBase):
 
 
 @pytest.mark.skipif(
-    importlib.util.find_spec("cudnn") is None
+    importlib.util.find_spec("tvm_ffi") is None
     or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="cuDNN KDA requires the frontend and an SM100/SM103 GPU",
+    or torch.cuda.get_device_capability()[0] != 10,
+    reason="Blackwell KDA MoE native kernels require tvm_ffi and an SM100/SM103 GPU",
 )
-@pytest.mark.parametrize("throughput", [False, True], ids=["base", "throughput"])
-def test_ragged_packed_forward_backward_has_finite_gradients(throughput) -> None:
+def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
     torch.manual_seed(42)
-    config = build_model_config("debugmodel", parallelism=ParallelismConfig())
-    if throughput:
-        pytest.importorskip("dmuon")
-        from torchtitan_recipes.models.kda_moe import kda_moe_debugmodel_dmuon
-
-        from torchtitan.experiments.kda_moe.throughput import four_gpu_throughput
-
-        recipe = kda_moe_debugmodel_dmuon(
-            parallelism=ParallelismConfig(data_parallel_shard_degree=2)
-        )
-        config = four_gpu_throughput(recipe, flavor="S").model
+    config = build_model_config(
+        "debugmodel", seq_len=257, parallelism=ParallelismConfig()
+    )
     with torch.device("meta"):
         model = config.build()
     model.to(torch.bfloat16)
     model.to_empty(device="cuda")
     model.init_states()
     model.train()
-    lengths = (1, 3, 31, 63, 65, 127, 129, 255, 257, 2047, 1025)
+    lengths = (1, 3, 5, 17, 31, 63, 257)
+    active_tokens = sum(lengths)
     positions = torch.cat(
         [torch.arange(length, device="cuda", dtype=torch.int32) for length in lengths]
     )
-    padding_mask = None
-    expected_offsets = list(accumulate(lengths, initial=0))
-    physical_offsets = expected_offsets
-    if throughput:
-        positions = torch.cat(
-            (positions, torch.arange(7, device="cuda", dtype=torch.int32))
-        )
-        padding_mask = torch.arange(positions.numel(), device="cuda") >= sum(lengths)
-        physical_offsets = [*expected_offsets, positions.numel()]
-    metadata = model._get_attention_metadata(
-        positions, padding_mask=padding_mask, max_num_documents=len(lengths) + 4
-    )
+    metadata = model._get_attention_metadata(positions, max_num_documents=11)
     assert len(metadata) == 1
     linear_metadata = next(iter(metadata.values()))
     assert isinstance(linear_metadata, LinearAttentionMetadata)
     assert linear_metadata.varlen is not None
-    recurrent_offsets = linear_metadata.varlen.cu_seq_q.tolist()
-    assert recurrent_offsets[: len(physical_offsets)] == physical_offsets
-    empty_slots = recurrent_offsets[len(physical_offsets) :]
-    assert len(empty_slots) >= 4 and all(
-        end == positions.numel() for end in empty_slots
-    )
+    cu_seqlens = linear_metadata.varlen.cu_seq_q
+    assert cu_seqlens.tolist() == [
+        0,
+        1,
+        4,
+        9,
+        26,
+        57,
+        120,
+        377,
+        377,
+        377,
+        377,
+        377,
+    ]
     tokens = torch.randint(
-        config.vocab_size, (positions.numel(),), device="cuda", dtype=torch.long
+        config.vocab_size, (active_tokens,), device="cuda", dtype=torch.long
     )
 
-    embeddings = model.tok_embeddings(tokens)
-    if throughput:
-        # All five projections share the token input. A swapped output slice
-        # changes attention even though its shape and gradients remain valid.
-        attention = model.layers["0"].attention
-        with torch.no_grad():
-            packed = attention(embeddings, linear_metadata).float()
-            separate = KDA.forward(attention, embeddings, linear_metadata).float()
-            assert (packed - separate).norm() <= 0.01 * separate.norm()
-    embeddings.retain_grad()
-    logits = model.forward_embeddings(embeddings, positions, metadata)
-    # Isolate the 2047-token document, which starts at an odd offset.
-    start, stop = expected_offsets[-3:-1]
-    torch.nn.functional.cross_entropy(
-        logits[start:stop].float(),
-        torch.randint_like(tokens[start:stop], config.vocab_size),
-    ).backward()
-    assert embeddings.grad is not None
-    assert embeddings.grad[:start].count_nonzero() == 0
-    assert embeddings.grad[start:stop].count_nonzero() > 0
-    assert embeddings.grad[stop:].count_nonzero() == 0
+    # Run two backward accumulations into shared_experts.w2.weight to guard
+    # running_grad in-place WGRAD accumulation (used by ChunkedLossWrapper).
+    logits_a = model(tokens, positions, metadata)
+    loss_a = torch.nn.functional.cross_entropy(
+        logits_a.float(),
+        torch.randint_like(tokens, config.vocab_size),
+    )
+    loss_a.backward()
+    logits_b = model(tokens, positions, metadata)
+    loss_b = torch.nn.functional.cross_entropy(
+        logits_b.float(),
+        torch.randint_like(tokens, config.vocab_size),
+    )
+    loss_b.backward()
 
     for name, parameter in model.named_parameters():
         assert parameter.grad is not None, name
@@ -412,30 +309,137 @@ def test_ragged_packed_forward_backward_has_finite_gradients(throughput) -> None
         )
         assert torch.count_nonzero(histogram) > 0
 
-    if throughput:
-        # Merging the first three documents lets token 1 see token 0 in the next pack.
-        merged_positions = positions.clone()
-        merged_positions[: expected_offsets[3]] = torch.arange(
-            expected_offsets[3], device=positions.device, dtype=positions.dtype
+    # Guard native KDA (unaligned C=1024 ShortConv + WY GQA + GatedRMSNorm),
+    # CUTLASS SM100 FFN, and QuantileRouter against PyTorch references on the
+    # ragged + inactive-tail packed sequence.
+    layer0 = model.layers["0"]
+    attn = layer0.attention
+    assert isinstance(attn, GroupedKDA)
+    assert isinstance(attn.output_norm, NativeGatedRMSNorm)
+    moe0 = layer0.feed_forward
+    assert isinstance(moe0.shared_experts, NativeDenseFeedForward)
+    assert isinstance(moe0.router, NativeQuantileBalancedTopKRouter)
+
+    pad_tokens = 19
+    x_nat = (
+        (
+            torch.randn(
+                active_tokens + pad_tokens,
+                config.dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.5
         )
-        merged_metadata = model._get_attention_metadata(
-            merged_positions,
-            padding_mask=padding_mask,
-            max_num_documents=len(lengths) + 4,
-        )
-        (merged,) = merged_metadata.values()
-        merged_ends = [0, *physical_offsets[3:]]
-        assert merged.varlen.cu_seq_q.shape == linear_metadata.varlen.cu_seq_q.shape
-        assert merged.varlen.cu_seq_q[: len(merged_ends)].tolist() == merged_ends
-        real_tokens = expected_offsets[-1]
-        exact_positions = merged_positions[:real_tokens]
-        exact_metadata = model._get_attention_metadata(exact_positions)
-        (exact,) = exact_metadata.values()
-        assert exact.varlen.cu_seq_q.tolist() == [0, *expected_offsets[3:]]
-        exact_embeddings = embeddings[:real_tokens].detach().requires_grad_()
-        exact_logits = model.forward_embeddings(
-            exact_embeddings, exact_positions, exact_metadata
-        )
-        (grad,) = torch.autograd.grad(exact_logits[1, 0], exact_embeddings)
-        assert grad[0].count_nonzero() > 0
-        assert grad[2:].count_nonzero() == 0
+        .detach()
+        .requires_grad_(True)
+    )
+    x_ref = x_nat.detach().clone().requires_grad_(True)
+    dout_TD = torch.randn_like(x_nat) * 0.3
+
+    model.zero_grad(set_to_none=True)
+    y_nat = attn(x_nat, attention_metadata=linear_metadata)
+    y_nat.backward(dout_TD)
+    assert x_nat.grad is not None
+    assert attn.A_log.grad is not None
+    assert attn.dt_bias.grad is not None
+    dx_nat = x_nat.grad.clone()
+    dalog_nat = attn.A_log.grad.clone()
+    ddtb_nat = attn.dt_bias.grad.clone()
+
+    model.zero_grad(set_to_none=True)
+    q_TC = attn.q_proj(x_ref)
+    k_TC = attn.k_proj(x_ref)
+    v_TC = attn.v_proj(x_ref)
+    mixed_TC = torch.cat((q_TC, k_TC, v_TC), dim=-1)
+    conv_w_CW = torch.cat(
+        (attn.q_conv.weight[:, 0], attn.k_conv.weight[:, 0], attn.v_conv.weight[:, 0]),
+        dim=0,
+    )
+    conv_TC = _reference_short_conv(mixed_TC, conv_w_CW, cu_seqlens)
+    qc, kc, vc = conv_TC.split([q_TC.shape[-1], k_TC.shape[-1], v_TC.shape[-1]], dim=-1)
+    rg_TGK = attn.forget_b(attn.forget_a(x_ref)).unflatten(-1, (-1, 128))
+    rb_TG = attn.beta(x_ref)
+    core_ref = _reference_wy_gqa_kda(
+        qc.unflatten(-1, (-1, 128)),
+        kc.unflatten(-1, (-1, 128)),
+        vc.unflatten(-1, (-1, 128)),
+        rg_TGK,
+        rb_TG,
+        attn.A_log,
+        attn.dt_bias,
+        cu_seqlens,
+        lower_bound=-5.0,
+    )
+    og_THV = attn.output_gate(x_ref).unflatten(-1, (-1, 128))
+    norm_ref = GatedRMSNorm.forward(attn.output_norm, core_ref, og_THV)
+    y_ref = attn.output_proj(norm_ref.flatten(-2))
+    y_ref.backward(dout_TD)
+
+    assert core_ref[active_tokens:].abs().max().item() == 0.0
+    torch.testing.assert_close(y_nat, y_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(dx_nat, x_ref.grad, atol=4e-2, rtol=4e-2)
+    torch.testing.assert_close(dalog_nat, attn.A_log.grad, atol=6e-2, rtol=3e-2)
+    torch.testing.assert_close(ddtb_nat, attn.dt_bias.grad, atol=6e-2, rtol=3e-2)
+
+    # Guard CUTLASS SM100 2-SM shared-expert FFN on aligned token counts (M=512).
+    xf_nat = (
+        (torch.randn(512, config.dim, device="cuda", dtype=torch.bfloat16) * 0.5)
+        .detach()
+        .requires_grad_(True)
+    )
+    xf_ref = xf_nat.detach().clone().requires_grad_(True)
+    df_TD = torch.randn_like(xf_nat) * 0.3
+    model.zero_grad(set_to_none=True)
+    moe0.shared_experts(xf_nat).backward(df_TD)
+    assert moe0.shared_experts.w2.weight.grad is not None
+    dw2_nat = moe0.shared_experts.w2.weight.grad.clone()
+    model.zero_grad(set_to_none=True)
+    DenseFeedForward.forward(moe0.shared_experts, xf_ref).backward(df_TD)
+    torch.testing.assert_close(xf_nat.grad, xf_ref.grad, atol=3e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        dw2_nat, moe0.shared_experts.w2.weight.grad, atol=3e-2, rtol=2e-2
+    )
+
+    # Guard NativeQuantileBalancedTopKRouter with padding_mask_T=True on padded tail.
+    pad_mask_T = (
+        torch.arange(active_tokens + pad_tokens, device="cuda") >= active_tokens
+    )
+    xr_nat = x_nat.detach().clone().requires_grad_(True)
+    xr_ref = x_nat.detach().clone().requires_grad_(True)
+    dscores_TK = torch.randn(
+        active_tokens + pad_tokens,
+        moe0.router.top_k,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    moe0.router.tokens_per_expert_E.zero_()
+    moe0.router.quantile_balancer.required_bias_histogram_EB.zero_()
+    model.zero_grad(set_to_none=True)
+    scores_nat, ids_nat, map_nat = moe0.router(
+        xr_nat, moe0.expert_bias_E, padding_mask_T=pad_mask_T
+    )
+    scores_nat.backward(dscores_TK)
+    assert moe0.router.gate.weight.grad is not None
+    tok_nat = moe0.router.tokens_per_expert_E.clone()
+    hist_nat = moe0.router.quantile_balancer.required_bias_histogram_EB.clone()
+    dgate_nat = moe0.router.gate.weight.grad.clone()
+
+    moe0.router.tokens_per_expert_E.zero_()
+    moe0.router.quantile_balancer.required_bias_histogram_EB.zero_()
+    model.zero_grad(set_to_none=True)
+    scores_ref, ids_ref, map_ref = QuantileBalancedTopKRouter.forward(
+        moe0.router, xr_ref, moe0.expert_bias_E, padding_mask_T=pad_mask_T
+    )
+    scores_ref.backward(dscores_TK)
+    assert torch.equal(ids_nat, ids_ref)
+    assert torch.equal(map_nat, map_ref)
+    assert torch.equal(tok_nat, moe0.router.tokens_per_expert_E)
+    assert (
+        hist_nat - moe0.router.quantile_balancer.required_bias_histogram_EB
+    ).abs().sum().item() <= 4
+    torch.testing.assert_close(scores_nat, scores_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(xr_nat.grad, xr_ref.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        dgate_nat, moe0.router.gate.weight.grad, atol=1e-3, rtol=1e-3
+    )

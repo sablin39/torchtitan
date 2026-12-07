@@ -5,11 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 from .flavors import build_model_config, MODEL_FLAVORS
+from .kernels import GroupedKDA, NativeWYKDA
 from .model import KDAMoEModel, QuantileBalancedMoE
 
 __all__ = [
     "build_model_config",
+    "GroupedKDA",
     "KDAMoEModel",
     "MODEL_FLAVORS",
+    "NativeWYKDA",
     "QuantileBalancedMoE",
 ]

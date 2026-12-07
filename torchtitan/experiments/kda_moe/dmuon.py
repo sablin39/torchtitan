@@ -23,6 +23,7 @@ from torchtitan.components.optim.optimizer import OptimizersContainer
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
+from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.trainer import Trainer
 
@@ -41,6 +42,7 @@ class DMuonKDAMoEModel(KDAMoEModel):
         layouts = {}
         for layer_id, layer in self.layers.items():
             attention = layer.attention
+            assert isinstance(attention, KDA)
             for name, parameter in layer.named_parameters():
                 if not parameter.requires_grad:
                     continue
@@ -54,8 +56,9 @@ class DMuonKDAMoEModel(KDAMoEModel):
                         "output_gate.weight",
                     )
                 ):
+                    num_proj_heads = parameter.shape[0] // attention.head_dim
                     layouts[fqn] = dmuon.MatrixLayout.view(
-                        attention.n_heads, attention.head_dim, parameter.shape[-1]
+                        num_proj_heads, attention.head_dim, parameter.shape[-1]
                     )
                 elif name.endswith(
                     (
@@ -135,7 +138,7 @@ class DMuon(dmuon.Muon, BaseOptimizer):
     def __init__(
         self, config: Config, *, model: nn.Module, params: list[nn.Parameter]
     ) -> None:
-        coefficients = ((3.4445, -4.7750, 2.0315),) * 8 + ((2.0, -1.5, 0.5),) * 2
+        coefficients = [[3.4445, -4.7750, 2.0315]] * 8 + [[2.0, -1.5, 0.5]] * 2
         super().__init__(
             model,
             param_groups=[{"params": params}],
@@ -249,7 +252,7 @@ class DMuonGradientClipper(GradientClipper):
 class DMuonOptim(Optim):
     @dataclass(kw_only=True, slots=True)
     class Config(Optim.Config):
-        optimizer: DMuonContainer.Config
+        optimizer: DMuonContainer.Config  # pyrefly: ignore [bad-override]
 
     def __init__(self, config: Config, **kwargs: Any) -> None:
         super().__init__(config, **kwargs)
@@ -263,8 +266,8 @@ class DMuonOptim(Optim):
 class DMuonTrainer(Trainer):
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
-        model: DMuonKDAMoEModel.Config
-        optim: DMuonOptim.Config
+        model: DMuonKDAMoEModel.Config  # pyrefly: ignore [bad-override]
+        optim: DMuonOptim.Config  # pyrefly: ignore [bad-override]
 
         def __post_init__(self) -> None:
             if (
@@ -277,7 +280,7 @@ class DMuonTrainer(Trainer):
                     "optim.enable_accelerator_graph=False."
                 )
             if self.precision.dtype != "bfloat16":
-                raise ValueError("KDA dMuon requires BF16 parameter storage.")
+                raise ValueError("KDA dMuon requires full-BF16 precision.")
             if self.debug.spmd_typechecking:
                 raise ValueError(
                     "dMuon communication buffers do not carry SPMD type annotations. "

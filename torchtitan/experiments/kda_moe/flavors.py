@@ -13,18 +13,16 @@ from functools import partial
 import torch
 import torch.nn as nn
 
+from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common import (
     Conv1d,
-    GatedRMSNorm,
     Linear,
     RowParallelLinear,
     Sigmoid,
-    SiTUGLU,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention.kda import InnerKDA, KDA
 from torchtitan.models.common.config_utils import (
     make_routed_experts_config,
     make_shared_expert_ffn_config,
@@ -38,8 +36,6 @@ from torchtitan.models.common.decoder_sharding import (
     rowwise_sharding_config,
     token_embedding_sharding_config,
 )
-from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
-from torchtitan.models.common.moe import QuantileBalancedTopKRouter
 from torchtitan.models.common.moe.sharding import (
     moe_sharding_config,
     router_gate_sharding_config,
@@ -53,7 +49,16 @@ from torchtitan.models.kimi_k3.sharding import (
 )
 from torchtitan.models.qwen3_5.model import Qwen35TransformerBlock
 
-from .cudnn_kda import CuDNNKDA
+from .kernels import (
+    GroupedInnerKDA,
+    GroupedKDA,
+    NativeDenseFeedForward,
+    NativeGatedRMSNorm,
+    NativeQuantileBalancedTopKRouter,
+    NativeSiTUGLU,
+    NativeWYKDA,
+    StackedHiMidLoLinear,
+)
 from .model import KDAMoEModel, QuantileBalancedMoE
 
 __all__ = ["KDAMoEModel", "MODEL_FLAVORS", "build_model_config"]
@@ -72,8 +77,8 @@ _ROUTED_EXPERT_INIT: dict[str, Callable] = {
 }
 
 
-def _situ_glu() -> SiTUGLU.Config:
-    return SiTUGLU.Config(beta=4.0, linear_beta=25.0)
+def _situ_glu() -> NativeSiTUGLU.Config:
+    return NativeSiTUGLU.Config(beta=4.0, linear_beta=25.0)
 
 
 _KDA_HEAD_DIM = 128
@@ -127,16 +132,18 @@ def _kda_config(
     *,
     dim: int,
     num_heads: int,
+    num_kv_heads: int,
     enable_sp: bool,
-) -> KDA.Config:
-    projection_dim = num_heads * _KDA_HEAD_DIM
+) -> GroupedKDA.Config:
+    q_dim = num_heads * _KDA_HEAD_DIM
+    kv_dim = num_kv_heads * _KDA_HEAD_DIM
 
-    def conv() -> Conv1d.Config:
+    def conv(channels: int) -> Conv1d.Config:
         return Conv1d.Config(
-            in_channels=projection_dim,
-            out_channels=projection_dim,
+            in_channels=channels,
+            out_channels=channels,
             kernel_size=_KDA_CONV_KERNEL_SIZE,
-            groups=projection_dim,
+            groups=channels,
             bias=False,
             param_init=_CONV_INIT,
             sharding_config=kda_conv_sharding_config(),
@@ -149,31 +156,32 @@ def _kda_config(
             sharding_config=replicated_input_colwise_sharding_config(),
         )
 
-    return KDA.Config(
+    return GroupedKDA.Config(
         n_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         head_dim=_KDA_HEAD_DIM,
         conv_kernel_size=_KDA_CONV_KERNEL_SIZE,
-        q_proj=colwise_linear(dim, projection_dim),
-        k_proj=colwise_linear(dim, projection_dim),
-        v_proj=colwise_linear(dim, projection_dim),
-        q_conv=conv(),
-        k_conv=conv(),
-        v_conv=conv(),
+        q_proj=colwise_linear(dim, q_dim),
+        k_proj=colwise_linear(dim, kv_dim),
+        v_proj=colwise_linear(dim, kv_dim),
+        q_conv=conv(q_dim),
+        k_conv=conv(kv_dim),
+        v_conv=conv(kv_dim),
         forget_a=_linear(
             dim,
             _KDA_HEAD_DIM,
             sharding_config=replicated_state_sharding_config("weight"),
         ),
-        forget_b=colwise_linear(_KDA_HEAD_DIM, projection_dim),
-        beta=colwise_linear(dim, num_heads),
-        output_gate=colwise_linear(dim, projection_dim),
-        inner_attention=InnerKDA.Config(
+        forget_b=colwise_linear(_KDA_HEAD_DIM, kv_dim),
+        beta=colwise_linear(dim, num_kv_heads),
+        output_gate=colwise_linear(dim, q_dim),
+        inner_attention=GroupedInnerKDA.Config(
             head_dim=_KDA_HEAD_DIM,
             conv_kernel_size=_KDA_CONV_KERNEL_SIZE,
-            kernel=CuDNNKDA.Config(),
+            kernel=NativeWYKDA.Config(),
             sharding_config=inner_kda_sharding_config(),
         ),
-        output_norm=GatedRMSNorm.Config(
+        output_norm=NativeGatedRMSNorm.Config(
             dim=_KDA_HEAD_DIM,
             eps=1e-5,
             activation_fn=Sigmoid.Config(),
@@ -181,7 +189,7 @@ def _kda_config(
             sharding_config=replicated_state_sharding_config("weight"),
         ),
         output_proj=RowParallelLinear.Config(
-            in_features=projection_dim,
+            in_features=q_dim,
             out_features=dim,
             param_init=_LINEAR_INIT,
             sharding_config=rowwise_sharding_config(
@@ -208,10 +216,10 @@ def _moe_config(
 ) -> QuantileBalancedMoE.Config:
     return QuantileBalancedMoE.Config(
         num_experts=num_experts,
-        router=QuantileBalancedTopKRouter.Config(
+        router=NativeQuantileBalancedTopKRouter.Config(
             num_experts=num_experts,
             top_k=top_k,
-            gate=HiMidLoLinear.Config(
+            gate=StackedHiMidLoLinear.Config(
                 in_features=dim,
                 out_features=num_experts,
                 backward_mode="hi_mid_lo",
@@ -236,7 +244,7 @@ def _moe_config(
             ),
             activation_fn=_situ_glu(),
         ),
-        shared_experts=replace(
+        shared_experts=derive(
             make_shared_expert_ffn_config(
                 dim=dim,
                 hidden_dim=shared_expert_hidden_dim,
@@ -244,6 +252,7 @@ def _moe_config(
                 w2_param_init=_LINEAR_INIT,
                 enable_sp=enable_sp,
             ),
+            NativeDenseFeedForward.Config,
             activation_fn=_situ_glu(),
         ),
         load_balance_coeff=None,
@@ -257,6 +266,8 @@ def _kda_moe_config(
     dim: int,
     vocab_size: int,
     num_layers: int,
+    num_heads: int,
+    num_kv_heads: int,
     expert_hidden_dim: int,
     num_experts: int,
     top_k: int,
@@ -266,11 +277,15 @@ def _kda_moe_config(
     enable_sp = parallelism.enable_sequence_parallel
     enable_ep = parallelism.expert_parallel_degree > 1
     norm_sharding = norm_sharding_config(enable_sp=enable_sp)
-    num_heads = dim // _KDA_HEAD_DIM
 
     layers = [
         Qwen35TransformerBlock.Config(
-            attention=_kda_config(dim=dim, num_heads=num_heads, enable_sp=enable_sp),
+            attention=_kda_config(
+                dim=dim,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                enable_sp=enable_sp,
+            ),
             feed_forward=_moe_config(
                 dim=dim,
                 expert_hidden_dim=expert_hidden_dim,
@@ -292,14 +307,15 @@ def _kda_moe_config(
         for _ in range(num_layers)
     ]
 
+    # Tied weights share lm_head's initializer, matching other tied decoders.
     return KDAMoEModel.Config(
         max_context_length=max_context_length,
         dim=dim,
         vocab_size=vocab_size,
+        enable_weight_tying=True,
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
-            param_init={"weight": nn.init.normal_},
             sharding_config=token_embedding_sharding_config(enable_sp=enable_sp),
         ),
         layers=layers,
@@ -318,37 +334,45 @@ MODEL_FLAVORS = {
         dim=256,
         vocab_size=2048,
         num_layers=3,
+        num_heads=4,
+        num_kv_heads=2,
         expert_hidden_dim=128,
         num_experts=8,
         top_k=2,
         shared_expert_hidden_dim=512,
     ),
     "S": dict(
-        dim=768,
-        vocab_size=163840,
-        num_layers=20,
-        expert_hidden_dim=384,
-        num_experts=60,
-        top_k=4,
-        shared_expert_hidden_dim=3072,
-    ),
-    "M": dict(
         dim=1024,
         vocab_size=163840,
-        num_layers=26,
-        expert_hidden_dim=512,
-        num_experts=60,
+        num_layers=24,
+        num_heads=8,
+        num_kv_heads=4,
+        expert_hidden_dim=256,
+        num_experts=64,
         top_k=4,
-        shared_expert_hidden_dim=4096,
+        shared_expert_hidden_dim=1280,
+    ),
+    "M": dict(
+        dim=1536,
+        vocab_size=163840,
+        num_layers=30,
+        num_heads=12,
+        num_kv_heads=6,
+        expert_hidden_dim=256,
+        num_experts=64,
+        top_k=4,
+        shared_expert_hidden_dim=1536,
     ),
     "L": dict(
-        dim=1280,
+        dim=2048,
         vocab_size=163840,
-        num_layers=32,
-        expert_hidden_dim=640,
-        num_experts=60,
+        num_layers=36,
+        num_heads=16,
+        num_kv_heads=8,
+        expert_hidden_dim=256,
+        num_experts=64,
         top_k=4,
-        shared_expert_hidden_dim=5120,
+        shared_expert_hidden_dim=1536,
     ),
 }
 
@@ -359,19 +383,24 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
 ) -> KDAMoEModel.Config:
-    context_len = 2047 if seq_len is None else seq_len
+    context_len = 2048 if seq_len is None else seq_len
     if not 1 <= context_len <= 262144:
         raise ValueError(
             f"KDA MoE supports seq_len from 1 through 262144, got {context_len}."
         )
     geometry = MODEL_FLAVORS[flavor]
-    dim = geometry["dim"]
     tp_degree = parallelism.tensor_parallel_degree
-    num_heads = dim // _KDA_HEAD_DIM
+    num_heads = geometry["num_heads"]
+    num_kv_heads = geometry["num_kv_heads"]
     if num_heads % tp_degree != 0:
         raise ValueError(
             f"KDA MoE tensor parallel degree ({tp_degree}) must divide "
-            f"the number of KDA heads ({num_heads}) for flavor {flavor}."
+            f"the number of query heads ({num_heads}) for flavor {flavor}."
+        )
+    if num_kv_heads % tp_degree != 0:
+        raise ValueError(
+            f"KDA MoE tensor parallel degree ({tp_degree}) must divide "
+            f"the number of key/value heads ({num_kv_heads}) for flavor {flavor}."
         )
     if geometry["shared_expert_hidden_dim"] % tp_degree != 0:
         raise ValueError(

@@ -12,10 +12,17 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.local_compile import compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
-from torchtitan.ops.scatter_add import deterministic_scatter_add
+
+# Shape suffix legend
+# (https://medium.com/@NoamShazeer/shape-suffixes-good-coding-style-f836e72e24fd):
+#   T = num tokens, D = model dimension (and trailing feature dims),
+#   E = num experts, e = num local experts (E / EP),
+#   K = top-k, N = routed token-expert slots (T * K),
+#   R = routed tokens assigned to local experts.
 
 
 @spmd.register_local_autograd_function
@@ -63,12 +70,207 @@ def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
 
 
+def _gather_sum_impl(
+    src_ND: torch.Tensor, inv_slot_indices_TK: torch.Tensor
+) -> torch.Tensor:
+    """Gather each token's ``K`` expert rows by ``inv_slot_indices_TK`` and sum in fp32."""
+    if torch.compiler.is_compiling():
+        torch._dynamo.mark_static(src_ND, -1)
+        torch._dynamo.mark_static(inv_slot_indices_TK, -1)
+    num_tokens, top_k = inv_slot_indices_TK.shape
+    rows_TKD = src_ND[inv_slot_indices_TK.reshape(-1)].view(
+        num_tokens, top_k, *src_ND.shape[1:]
+    )
+    acc_TD = rows_TKD[:, 0].to(torch.float32)
+    for k in range(1, top_k):
+        acc_TD = acc_TD + rows_TKD[:, k].to(torch.float32)
+    return acc_TD.to(src_ND.dtype)
+
+
+def _score_and_combine_fwd_impl(
+    routed_output_ND: torch.Tensor,
+    topk_scores_TK: torch.Tensor,
+    inv_slot_indices_TK: torch.Tensor,
+) -> torch.Tensor:
+    """Gather expert outputs per token, weight by ``topk_scores_TK``, and sum in fp32."""
+    if torch.compiler.is_compiling():
+        torch._dynamo.mark_static(routed_output_ND, -1)
+        torch._dynamo.mark_static(topk_scores_TK, -1)
+        torch._dynamo.mark_static(inv_slot_indices_TK, -1)
+    num_tokens, top_k = inv_slot_indices_TK.shape
+    feature_shape = routed_output_ND.shape[1:]
+    rows_TKD = routed_output_ND[inv_slot_indices_TK.reshape(-1)].view(
+        num_tokens, top_k, *feature_shape
+    )
+    scores_TK1 = topk_scores_TK.to(torch.float32).view(
+        num_tokens, top_k, *([1] * len(feature_shape))
+    )
+    acc_TD = rows_TKD[:, 0].to(torch.float32) * scores_TK1[:, 0]
+    for k in range(1, top_k):
+        acc_TD = acc_TD + rows_TKD[:, k].to(torch.float32) * scores_TK1[:, k]
+    return acc_TD.to(routed_output_ND.dtype)
+
+
+def _grad_routed_output_impl(
+    grad_out_TD: torch.Tensor,
+    topk_scores_TK: torch.Tensor,
+    slot_perm_N: torch.Tensor,
+) -> torch.Tensor:
+    """Compute ``grad_routed_output_ND`` in expert-sorted row order without scatter."""
+    if torch.compiler.is_compiling():
+        torch._dynamo.mark_static(grad_out_TD, -1)
+        torch._dynamo.mark_static(topk_scores_TK, -1)
+    top_k = topk_scores_TK.shape[1]
+    feature_shape = grad_out_TD.shape[1:]
+    grad_expanded_ND = grad_out_TD[slot_perm_N // top_k]
+    scores_N1 = (
+        topk_scores_TK.reshape(-1)[slot_perm_N]
+        .to(torch.float32)
+        .view(slot_perm_N.shape[0], *([1] * len(feature_shape)))
+    )
+    return (grad_expanded_ND * scores_N1).to(grad_out_TD.dtype)
+
+
+def _grad_topk_scores_impl(
+    grad_out_TD: torch.Tensor,
+    routed_output_ND: torch.Tensor,
+    inv_slot_indices_TK: torch.Tensor,
+    scores_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute ``grad_topk_scores_TK`` by dot-producting each token grad with its K rows."""
+    if torch.compiler.is_compiling():
+        torch._dynamo.mark_static(grad_out_TD, -1)
+        torch._dynamo.mark_static(routed_output_ND, -1)
+        torch._dynamo.mark_static(inv_slot_indices_TK, -1)
+    num_tokens, top_k = inv_slot_indices_TK.shape
+    grad_f32_TD = grad_out_TD.flatten(1).to(torch.float32)
+    rows_TKD = (
+        routed_output_ND[inv_slot_indices_TK.reshape(-1)]
+        .view(num_tokens, top_k, *routed_output_ND.shape[1:])
+        .flatten(2)
+    )
+    grad_scores_list = [
+        (grad_f32_TD * rows_TKD[:, k].to(torch.float32)).sum(dim=-1)
+        for k in range(top_k)
+    ]
+    return torch.stack(grad_scores_list, dim=-1).to(scores_dtype)
+
+
+_compiled_gather_sum = compile(
+    _gather_sum_impl, fullgraph=True, dynamic=True, recompile_limit=32
+)
+_compiled_score_and_combine_fwd = compile(
+    _score_and_combine_fwd_impl, fullgraph=True, dynamic=True, recompile_limit=32
+)
+_compiled_grad_routed_output = compile(
+    _grad_routed_output_impl, fullgraph=True, dynamic=True, recompile_limit=32
+)
+_compiled_grad_topk_scores = compile(
+    _grad_topk_scores_impl, fullgraph=True, dynamic=True, recompile_limit=32
+)
+
+
+def _run_compiled_or_eager(
+    compiled_fn, eager_fn, tensor: torch.Tensor, *args
+) -> torch.Tensor:
+    if (
+        tensor.device.type == "cpu"
+        or torch.compiler.is_compiling()
+        or torch.compiler._is_non_strict_tracing()
+    ):
+        return eager_fn(tensor, *args)
+    return compiled_fn(tensor, *args)
+
+
+@spmd.register_local_autograd_function
+class _GatherTokenRows(torch.autograd.Function):
+    """Gather token rows ``out[r] = x[token_indices_N[r]]`` with gather-sum backward.
+
+    Each token ``t`` owns the ``K`` expert-sorted slots ``inv_slot_indices_TK[t, :]``,
+    which form a bijection on ``0 .. T*K - 1``. Backward gathers those ``K`` rows per
+    token and sums them directly instead of running a generic scatter-add.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx,
+        x_TD: torch.Tensor,
+        token_indices_N: torch.Tensor,
+        inv_slot_indices_TK: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(inv_slot_indices_TK)
+        return x_TD[token_indices_N]
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def backward(ctx, grad_routed_input_ND: torch.Tensor):
+        (inv_slot_indices_TK,) = ctx.saved_tensors
+        grad_x_TD = _run_compiled_or_eager(
+            _compiled_gather_sum,
+            _gather_sum_impl,
+            grad_routed_input_ND,
+            inv_slot_indices_TK,
+        )
+        return grad_x_TD, None, None
+
+
+@spmd.register_local_autograd_function
+class _ScoreAndCombineRows(torch.autograd.Function):
+    """Gather expert outputs per token, weight by router scores, and sum in fp32."""
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx,
+        routed_output_ND: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        inv_slot_indices_TK: torch.Tensor,
+    ) -> torch.Tensor:
+        saved_routed_output = (
+            routed_output_ND
+            if topk_scores_TK.requires_grad
+            else routed_output_ND.new_empty(0)
+        )
+        ctx.save_for_backward(saved_routed_output, topk_scores_TK, inv_slot_indices_TK)
+        return _run_compiled_or_eager(
+            _compiled_score_and_combine_fwd,
+            _score_and_combine_fwd_impl,
+            routed_output_ND.detach(),
+            topk_scores_TK.detach(),
+            inv_slot_indices_TK,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_out_TD: torch.Tensor):  # pyrefly: ignore[bad-override]
+        routed_output_ND, topk_scores_TK, inv_slot_indices_TK = ctx.saved_tensors
+        grad_routed_output_ND = None
+        grad_topk_scores_TK = None
+        if ctx.needs_input_grad[0]:
+            slot_perm_N = _inverse_permutation(inv_slot_indices_TK.reshape(-1))
+            grad_routed_output_ND = _run_compiled_or_eager(
+                _compiled_grad_routed_output,
+                _grad_routed_output_impl,
+                grad_out_TD,
+                topk_scores_TK,
+                slot_perm_N,
+            )
+        if ctx.needs_input_grad[1]:
+            grad_topk_scores_TK = _run_compiled_or_eager(
+                _compiled_grad_topk_scores,
+                _grad_topk_scores_impl,
+                grad_out_TD,
+                routed_output_ND,
+                inv_slot_indices_TK,
+                topk_scores_TK.dtype,
+            )
+        return grad_routed_output_ND, grad_topk_scores_TK, None
+
+
 @dataclass(frozen=True, kw_only=True)
 class LocalDispatchMetadata:
     """Metadata returned by LocalTokenDispatcher.dispatch() for use in combine()."""
 
-    token_indices_experts_sorted_N: torch.Tensor  # noqa: N815
-    topk_scores_experts_sorted_N: torch.Tensor  # noqa: N815
+    inv_slot_indices_TK: torch.Tensor  # noqa: N815
+    topk_scores_TK: torch.Tensor  # noqa: N815
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,7 +315,6 @@ class LocalTokenDispatcher(Module):
     def _local_reorder(
         self,
         x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Reorder tokens by expert assignment for local expert computation.
@@ -123,29 +324,29 @@ class LocalTokenDispatcher(Module):
 
         Args:
             x_TD: ``(T, D)`` input tokens
-            topk_scores_TK: ``(T, K)`` routing scores
             topk_expert_ids_TK: ``(T, K)`` expert indices
 
         Returns:
             routed_input_ND: ``(N, D)`` where N = T*K. Tokens in expert-sorted
                 order.
             token_indices_experts_sorted_N: ``(N,)`` token-to-original mapping
-            topk_scores_experts_sorted_N: ``(N,)`` scores in expert-sorted order
+            inv_slot_indices_TK: ``(T, K)`` token-choice to expert-sorted row mapping
         """
-        # Reorder the token indices to match the order of the experts where N = T*K
-        token_indices_experts_sorted_N = torch.argsort(
+        slot_perm_N = torch.argsort(
             topk_expert_ids_TK.view(-1).to(self._expert_ids_sort_dtype), stable=True
         )
-        topk_scores_experts_sorted_N = topk_scores_TK.view(-1)[
-            token_indices_experts_sorted_N
-        ]
-        token_indices_experts_sorted_N = token_indices_experts_sorted_N // self.top_k
-        routed_input_ND = x_TD[token_indices_experts_sorted_N]
+        inv_slot_indices_TK = _inverse_permutation(slot_perm_N).view(
+            topk_expert_ids_TK.shape
+        )
+        token_indices_experts_sorted_N = slot_perm_N // self.top_k
+        routed_input_ND = _GatherTokenRows.apply(
+            x_TD, token_indices_experts_sorted_N, inv_slot_indices_TK
+        )
 
         return (
             routed_input_ND,
             token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
+            inv_slot_indices_TK,
         )
 
     def dispatch(
@@ -171,14 +372,12 @@ class LocalTokenDispatcher(Module):
         """
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         # R = N (no EP all-to-all)
-        (
-            routed_input_RD,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_RD, _, inv_slot_indices_TK = self._local_reorder(
+            x_TD, topk_expert_ids_TK
+        )
         metadata = LocalDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            inv_slot_indices_TK=inv_slot_indices_TK,
+            topk_scores_TK=topk_scores_TK,
         )
         return routed_input_RD, num_local_tokens_per_expert_E, metadata
 
@@ -188,7 +387,7 @@ class LocalTokenDispatcher(Module):
         metadata: LocalDispatchMetadata,
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Score and scatter_add routed expert outputs.
+        """Score and combine routed expert outputs per token.
 
         Args:
             routed_output_RD: ``(R, D)`` expert outputs
@@ -197,33 +396,26 @@ class LocalTokenDispatcher(Module):
         Returns:
             out_TD: ``(T, D)`` combined output.
         """
-        # The scatter-add reads the expert outputs with bare ops.
-        remat.recompute_needs_tensor(routed_output_RD)
-        return self._score_and_scatter_add(
+        del x_TD
+        # The gather-sum combine reads the expert outputs and scores with bare ops.
+        remat.recompute_needs_tensor(routed_output_RD, metadata.topk_scores_TK)
+        return self._score_and_combine(
             routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
-            x_TD,
+            metadata.topk_scores_TK,
+            metadata.inv_slot_indices_TK,
         )
 
-    def _score_and_scatter_add(
+    def _score_and_combine(
         self,
         routed_output_ND: torch.Tensor,
-        topk_scores_N: torch.Tensor,
-        token_indices_N: torch.Tensor,
-        x_TD: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        inv_slot_indices_TK: torch.Tensor,
     ) -> torch.Tensor:
         """Weight expert-sorted outputs by their router scores and sum them per token."""
-        # Type promotion computes the product in float32 without materializing a
-        # float32 copy of the routed output, which the multiply would save for
-        # backward (twice the bytes of the routed output itself).
-        routed_output_ND = (
-            routed_output_ND * topk_scores_N.reshape(-1, 1).to(torch.float32)
-        ).to(routed_output_ND.dtype)
-        return deterministic_scatter_add(
-            torch.zeros_like(x_TD),
-            token_indices_N.reshape(-1, 1).expand(-1, x_TD.shape[-1]),
+        return _ScoreAndCombineRows.apply(
             routed_output_ND,
+            topk_scores_TK,
+            inv_slot_indices_TK,
         )
 
 
@@ -449,8 +641,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
+            inv_slot_indices_TK,
             permuted_indices,
             input_splits,
             output_splits,
@@ -460,7 +651,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             recompute=self.remat_should_recompute("dispatch"),
         )(
             x_TD,
-            topk_scores_TK,
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
         )
@@ -475,8 +665,8 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         input_splits_list = input_splits.tolist()
         output_splits_list = output_splits.tolist()
         metadata = AllToAllDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            inv_slot_indices_TK=inv_slot_indices_TK,
+            topk_scores_TK=topk_scores_TK,
             # Pre-permute shape: the all-to-all output, which padding
             # dispatchers (TorchAO) may grow in _permute.
             input_shape=torch.Size((sum(output_splits_list), x_TD.shape[-1])),
@@ -489,7 +679,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
     def _dispatch(
         self,
         x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         num_local_tokens_per_expert_E: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
@@ -501,11 +690,9 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         the splits come back as CPU tensors.
         """
         # (N, D) where N = T*K; the all-to-all below produces (R, D).
-        (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_ND, _, inv_slot_indices_TK = self._local_reorder(
+            x_TD, topk_expert_ids_TK
+        )
 
         with maybe_set_sparse_mesh():
             ep_group = spmd_mesh_group(MeshAxisName.EP)
@@ -561,8 +748,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         return (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
+            inv_slot_indices_TK,
             permuted_indices,
             input_splits,
             output_splits,
@@ -637,7 +823,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         metadata: AllToAllDispatchMetadata,
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Reverse the dispatch: unpermute + all-to-all + score + scatter_add.
+        """Reverse the dispatch: unpermute + all-to-all + score and combine.
 
         Args:
             routed_output_RD: ``(R, D)`` expert outputs in expert-major order
@@ -662,28 +848,26 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             recompute=self.remat_should_recompute("combine"),
         )(
             routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
+            metadata.topk_scores_TK,
+            metadata.inv_slot_indices_TK,
             metadata.permuted_indices,
             metadata.input_shape,
             metadata.input_splits,
             metadata.output_splits,
-            x_TD,
         )
         return out_TD
 
     def _combine(
         self,
         routed_output_RD: torch.Tensor,
-        topk_scores_experts_sorted_N: torch.Tensor,
-        token_indices_experts_sorted_N: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        inv_slot_indices_TK: torch.Tensor,
         permuted_indices: torch.Tensor,
         input_shape: torch.Size,
         input_splits: list[int],
         output_splits: list[int],
-        x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Unpermute, all-to-all back to token ranks, then score and scatter-add.
+        """Unpermute, all-to-all back to token ranks, then score and combine.
 
         Runs as the single ``<fqn>.combine`` remat region.
         """
@@ -700,11 +884,10 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             routed_output_RD = spmd.reinterpret_mesh(
                 routed_output_RD, spmd.current_mesh()
             )
-        return self._score_and_scatter_add(
+        return self._score_and_combine(
             routed_output_RD,
-            topk_scores_experts_sorted_N,
-            token_indices_experts_sorted_N,
-            x_TD,
+            topk_scores_TK,
+            inv_slot_indices_TK,
         )
 
 
@@ -752,11 +935,9 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
-        (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_ND, _, inv_slot_indices_TK = self._local_reorder(
+            x_TD, topk_expert_ids_TK
+        )
 
         input_shape = routed_input_ND.shape
         (
@@ -766,8 +947,8 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         ) = self._permute(routed_input_ND, num_local_tokens_per_expert_E, ep_size=1)
 
         metadata = AllToAllDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            inv_slot_indices_TK=inv_slot_indices_TK,
+            topk_scores_TK=topk_scores_TK,
             input_shape=input_shape,
             permuted_indices=permuted_indices,
             # Unused in the EP=1 combine path (no all-to-all to reverse).
@@ -790,20 +971,20 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
             )
 
         # EP=1: strip the padding (via _unpermute) to recover expert-sorted
-        # order, then apply the local score + scatter_add used by the EP=1
+        # order, then apply the local score and combine used by the EP=1
         # path. Mirrors LocalTokenDispatcher.combine, plus the unpad.
+        del x_TD
         assert isinstance(metadata, AllToAllDispatchMetadata)
-        # The unpermute reads the expert outputs with bare ops.
-        remat.recompute_needs_tensor(routed_output_RD)
+        # The unpermute and combine read the expert outputs and scores with bare ops.
+        remat.recompute_needs_tensor(routed_output_RD, metadata.topk_scores_TK)
         routed_output_RD = self._unpermute(
             routed_output_RD, metadata.input_shape, metadata.permuted_indices
         )
 
-        return self._score_and_scatter_add(
+        return self._score_and_combine(
             routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
-            x_TD,
+            metadata.topk_scores_TK,
+            metadata.inv_slot_indices_TK,
         )
 
     def _permute(
