@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import AttentionMetadataMap
 from torchtitan.models.common.attention.linear_attention import LinearAttentionMetadata
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
@@ -104,6 +105,7 @@ class RWKV7Model(Decoder):
     """RWKV7 decoder for supervised training on packed documents."""
 
     state_dict_adapter_cls = RWKV7StateDictAdapter
+    config: "RWKV7Model.Config"  # pyrefly: ignore [bad-override]
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -113,7 +115,20 @@ class RWKV7Model(Decoder):
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(regions=["loss"])
         )
+        # Use cuBLASLt's full-precision reduction without split-K. This makes
+        # BF16 GEMM results independent of the packed token count. The setting
+        # is process-wide; preserve PyTorch's default when it is disabled.
+        disable_split_k: bool = False
         norm: RMSNorm.Config | LayerNorm.Config  # pyrefly: ignore [bad-override]
+
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        if self.config.disable_split_k:
+            torch.backends.cuda.preferred_blas_library("cublaslt")
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
+                False,
+                False,
+            )
+        super()._parallelize(parallelism_context)
 
     def forward_embeddings(
         self,

@@ -4,10 +4,15 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from unittest import mock
+
 import pytest
 import torch
+import torch.distributed as dist
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.rwkv7 import build_model_config
 from torchtitan.models.rwkv7.state_dict_adapter import RWKV7StateDictAdapter
 
@@ -26,6 +31,51 @@ def test_cpu_initialization_writes_every_parameter() -> None:
             assert parameter.count_nonzero().item() > 0, name
     assert model.layers["0"].pre_norm is not None
     assert model.layers["1"].pre_norm is None
+
+
+@pytest.mark.parametrize("disable_split_k", [False, True])
+def test_split_k_setting_is_applied_during_parallelization(
+    disable_split_k: bool,
+) -> None:
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    context = ParallelismContext(
+        dp_replicate=1,
+        dp_shard=1,
+        cp=1,
+        tp=1,
+        pp=1,
+        ep=1,
+        world_size=1,
+        enable_sequence_parallel=False,
+    )
+    try:
+        with mock.patch(
+            "torchtitan.distributed.parallelism_context.device_type", "cpu"
+        ):
+            context.build_mesh()
+        config = build_model_config(
+            "debugmodel", seq_len=128, parallelism=ParallelismConfig()
+        )
+        config.disable_split_k = disable_split_k
+        model = config.build()
+        with (
+            mock.patch(
+                "torch.backends.cuda.preferred_blas_library"
+            ) as preferred_library,
+            mock.patch.object(
+                torch._C,
+                "_set_cublas_allow_bf16_reduced_precision_reduction",
+            ) as reduced_precision,
+        ):
+            model._parallelize(context)
+        assert preferred_library.call_count == int(disable_split_k)
+        if disable_split_k:
+            preferred_library.assert_called_once_with("cublaslt")
+            reduced_precision.assert_called_once_with(False, False)
+        else:
+            reduced_precision.assert_not_called()
+    finally:
+        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize(

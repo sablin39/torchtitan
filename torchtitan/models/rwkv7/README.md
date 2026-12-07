@@ -89,6 +89,18 @@ bitwise. `--checks prefill` retains the separate packed-prefill comparison; its
 shape-dependent BF16 accumulation can exceed that tolerance and remains under
 review. Official-CUDA generation parity has not been established.
 
+Set `config.model.disable_split_k = True` after `build_model_config()` to select
+cuBLASLt and full-precision BF16 reduction with split-K disabled during model
+parallelization. This makes the native packed and independent forwards agree
+bitwise in the GPU tests; it does not change the exported HF model. Both BLAS
+settings are process-wide, so do not enable this when another model in the same
+process requires different BLAS behavior. The default is `False`, which leaves
+PyTorch's BLAS settings untouched.
+
+On the measured L20D setup, this setting made four-token 1.5B generation about
+5.8% faster and two-GPU FSDP2 training about 0.35% slower, with unchanged peak
+memory. The packed-prefill issue remains under review.
+
 ## Throughput baseline
 
 `scripts/benchmark_rwkv7.py` measures complete optimizer steps with real

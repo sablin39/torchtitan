@@ -5,11 +5,15 @@
 # LICENSE file in the root directory of this source tree.
 
 from typing import Any
+from unittest import mock
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import create_varlen_metadata_for_document
 from torchtitan.models.common.attention.linear_attention import LinearAttentionMetadata
 from torchtitan.models.rwkv7 import build_model_config
@@ -117,12 +121,16 @@ def test_hf_uncached_generation_ignores_cache_history() -> None:
 def test_fused_prologue_supports_model_width_and_packed_documents() -> None:
     torch.manual_seed(42)
     num_tokens, dim = 128, 768
-    inputs = tuple(
-        torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        for shape in ((num_tokens, dim), (dim,), (dim,), (6, dim))
+    x, weight, bias, mix = inputs = (
+        torch.randn(
+            (num_tokens, dim), device="cuda", dtype=torch.bfloat16, requires_grad=True
+        ),
+        torch.randn((dim,), device="cuda", dtype=torch.bfloat16, requires_grad=True),
+        torch.randn((dim,), device="cuda", dtype=torch.bfloat16, requires_grad=True),
+        torch.randn((6, dim), device="cuda", dtype=torch.bfloat16, requires_grad=True),
     )
     cu_seqlens = torch.tensor([0, 37, 64, num_tokens], device="cuda", dtype=torch.int32)
-    outputs = fused_prologue(*inputs, cu_seqlens)
+    outputs = fused_prologue(x, weight, bias, mix, cu_seqlens)
 
     def reference() -> tuple[torch.Tensor, ...]:
         normalized = torch.nn.functional.layer_norm(
@@ -147,56 +155,84 @@ def test_fused_prologue_supports_model_width_and_packed_documents() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
-def test_packed_documents_match_independent_forwards_and_backward() -> None:
+@pytest.mark.parametrize("disable_split_k", [False, True])
+def test_packed_documents_match_independent_forwards_and_backward(
+    disable_split_k: bool,
+) -> None:
     torch.manual_seed(42)
     config = build_model_config(
         "debugmodel", seq_len=128, parallelism=ParallelismConfig()
     )
+    config.disable_split_k = disable_split_k
     config.layers = config.layers[:2]
-    model = config.build().cuda().to(torch.bfloat16)
-    model.init_states()
-    lengths = (5, 37, 22)
-    positions = torch.cat(
-        [torch.arange(length, device="cuda", dtype=torch.int32) for length in lengths]
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    context = ParallelismContext(
+        dp_replicate=1,
+        dp_shard=1,
+        cp=1,
+        tp=1,
+        pp=1,
+        ep=1,
+        world_size=1,
+        enable_sequence_parallel=False,
     )
-    metadata = LinearAttentionMetadata(
-        varlen=create_varlen_metadata_for_document(positions),
-        num_conv_history_tokens=0,
-    )
-    packed_embeddings = torch.randn(
-        sum(lengths), config.dim, device="cuda", dtype=torch.bfloat16
-    )
+    with mock.patch("torchtitan.distributed.parallelism_context.device_type", "cuda"):
+        context.build_mesh()
+    try:
+        model = config.build().cuda().to(torch.bfloat16)
+        model._parallelize(context)
+        model.init_states()
+        lengths = (5, 37, 22)
+        positions = torch.cat(
+            [
+                torch.arange(length, device="cuda", dtype=torch.int32)
+                for length in lengths
+            ]
+        )
+        metadata = LinearAttentionMetadata(
+            varlen=create_varlen_metadata_for_document(positions),
+            num_conv_history_tokens=0,
+        )
+        packed_embeddings = torch.randn(
+            sum(lengths), config.dim, device="cuda", dtype=torch.bfloat16
+        )
 
-    packed = model.forward_embeddings(
-        packed_embeddings,
-        attention_metadata={
-            type(model.layers["0"].attention.inner_attention): metadata
-        },
-    )
-    independent = []
-    start = 0
-    for length in lengths:
-        document = packed_embeddings[start : start + length].clone()
-        independent.append(model.forward_embeddings(document))
-        start += length
-    expected = torch.cat(independent)
-    torch.testing.assert_close(packed, expected, atol=0.02, rtol=0.02)
+        packed = model.forward_embeddings(
+            packed_embeddings,
+            attention_metadata={
+                type(model.layers["0"].attention.inner_attention): metadata
+            },
+        )
+        independent = []
+        start = 0
+        for length in lengths:
+            document = packed_embeddings[start : start + length].clone()
+            independent.append(model.forward_embeddings(document))
+            start += length
+        expected = torch.cat(independent)
+        if config.disable_split_k:
+            assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+            torch.testing.assert_close(packed, expected, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(packed, expected, atol=0.02, rtol=0.02)
 
-    packed_embeddings.requires_grad_()
-    packed = model.forward_embeddings(
-        packed_embeddings,
-        attention_metadata={
-            type(model.layers["0"].attention.inner_attention): metadata
-        },
-    )
-    packed.float().square().mean().backward()
-    assert packed_embeddings.grad is not None
-    assert torch.isfinite(packed_embeddings.grad).all()
-    assert packed_embeddings.grad.abs().max() > 0
-    for name, parameter in model.named_parameters():
-        if name == "tok_embeddings.weight":
-            assert parameter.grad is None
-            continue
-        assert parameter.grad is not None, name
-        assert torch.isfinite(parameter.grad).all(), name
-        assert parameter.grad.abs().max() > 0, name
+        packed_embeddings.requires_grad_()
+        packed = model.forward_embeddings(
+            packed_embeddings,
+            attention_metadata={
+                type(model.layers["0"].attention.inner_attention): metadata
+            },
+        )
+        packed.float().square().mean().backward()
+        assert packed_embeddings.grad is not None
+        assert torch.isfinite(packed_embeddings.grad).all()
+        assert packed_embeddings.grad.abs().max() > 0
+        for name, parameter in model.named_parameters():
+            if name == "tok_embeddings.weight":
+                assert parameter.grad is None
+                continue
+            assert parameter.grad is not None, name
+            assert torch.isfinite(parameter.grad).all(), name
+            assert parameter.grad.abs().max() > 0, name
+    finally:
+        dist.destroy_process_group()
