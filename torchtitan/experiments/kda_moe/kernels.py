@@ -55,12 +55,18 @@ from torchtitan.models.common.norm import GatedRMSNorm
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _CUTLASS_ROOT = Path(__file__).resolve().parents[3] / "third_party" / "cutlass"
+_CSRC_HEADERS = (
+    "common.cuh",
+    "mxfp8_common.cuh",
+)
 _CSRC_SOURCES = (
     "short_conv_and_norm.cu",
     "quantile_router.cu",
     "ffn_dual_situ.cu",
     "kda_wy_gqa.cu",
-    "mxfp8_fused.cu",
+    "mxfp8_ce.cu",
+    "mxfp8_epilogues.cu",
+    "moe_dispatch.cu",
 )
 _NATIVE_MOD_CACHE: dict[tuple[int, int], Any] = {}
 _WY_CKPT_CHUNK = 16
@@ -86,7 +92,7 @@ def load_native_kernels(device: torch.device | None = None) -> Any:
         return cached
 
     hasher = hashlib.sha256()
-    for fname in ("common.cuh", *_CSRC_SOURCES):
+    for fname in (*_CSRC_HEADERS, *_CSRC_SOURCES):
         hasher.update((_CSRC_DIR / fname).read_bytes())
     digest = hasher.hexdigest()[:12]
 

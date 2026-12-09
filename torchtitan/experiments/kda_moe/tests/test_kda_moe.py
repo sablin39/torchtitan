@@ -450,6 +450,8 @@ def test_ragged_packed_forward_backward_has_finite_gradients() -> None:
 
 def test_kda_moe_mxfp8_config_transform() -> None:
     """Guard dense MXFP8 config validation and uniform per-layer replacement."""
+    from torchtitan_recipes.models import kda_moe
+
     from torchtitan.experiments.kda_moe import (
         apply_kda_moe_mxfp8,
         CuTeDSLMXFP8Linear,
@@ -458,12 +460,10 @@ def test_kda_moe_mxfp8_config_transform() -> None:
         FusedMXFP8SiTUGLUDenseFFN,
         FusedResidualKDAMoEBlock,
         JointMXFP8GroupedKDA,
-        MXFP8RoutedExperts,
         NativeLocalTokenDispatcher,
         WarpdriveGQAKDA,
     )
     from torchtitan.experiments.kda_moe.kernels import GroupedInnerKDA
-    from torchtitan_recipes.models import kda_moe
 
     base_cfg = kda_moe.kda_moe_debugmodel()
     mx_cfg = apply_kda_moe_mxfp8(
@@ -504,20 +504,12 @@ def test_kda_moe_mxfp8_config_transform() -> None:
             layer_cfg.feed_forward.routed_experts.token_dispatcher,
             NativeLocalTokenDispatcher.Config,
         )
-        assert not isinstance(
-            layer_cfg.feed_forward.routed_experts, MXFP8RoutedExperts.Config
-        )
 
-    rmoe_cfg = apply_kda_moe_mxfp8(base_cfg, routed_moe_mxfp8=True)
-    assert isinstance(rmoe_cfg.model.lm_head, CuTeDSLMXFP8Linear.Config)
-    assert rmoe_cfg.model.lm_head.wgrad_only is True
-    assert rmoe_cfg.model.lm_head.asymmetric_bwd_only is False
-    assert isinstance(rmoe_cfg.loss, FusedMXFP8ChunkedLossWrapper.Config)
-    for layer_cfg in rmoe_cfg.model.layers:
-        assert isinstance(layer_cfg.feed_forward, QuantileBalancedMoE.Config)
-        assert isinstance(
-            layer_cfg.feed_forward.routed_experts, MXFP8RoutedExperts.Config
-        )
+    wgrad_head_cfg = apply_kda_moe_mxfp8(base_cfg)
+    assert isinstance(wgrad_head_cfg.model.lm_head, CuTeDSLMXFP8Linear.Config)
+    assert wgrad_head_cfg.model.lm_head.wgrad_only is True
+    assert wgrad_head_cfg.model.lm_head.asymmetric_bwd_only is False
+    assert isinstance(wgrad_head_cfg.loss, FusedMXFP8ChunkedLossWrapper.Config)
 
     bf16_head_cfg = apply_kda_moe_mxfp8(base_cfg, lm_head_mode="bf16")
     assert not isinstance(bf16_head_cfg.model.lm_head, CuTeDSLMXFP8Linear.Config)
@@ -563,13 +555,14 @@ def test_kda_moe_mxfp8_config_transform() -> None:
 )
 def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
     """Guard dense MXFP8 parity, Warpdrive ragged pad masking, and CUDA graphs."""
+    from torchtitan_recipes.models import kda_moe
+
     from torchtitan.experiments.kda_moe import (
         apply_kda_moe_mxfp8,
         CuTeDSLMXFP8Linear,
         WarpdriveGQAKDA,
     )
     from torchtitan.experiments.kda_moe.kernels import _reference_wy_gqa_kda
-    from torchtitan_recipes.models import kda_moe
 
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -579,7 +572,8 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
         ref_f = ref.detach().float()
         err = ref_f - test.detach().float()
         return float(
-            10.0 * torch.log10((ref_f.pow(2).sum() + 1e-30) / (err.pow(2).sum() + 1e-30))
+            10.0
+            * torch.log10((ref_f.pow(2).sum() + 1e-30) / (err.pow(2).sum() + 1e-30))
         )
 
     # 1. CuTeDSLMXFP8Linear aligned, odd-row fallback, asymmetric, wgrad_only, and inplace accum.
@@ -600,7 +594,9 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
             .build()
             .to(device=device, dtype=torch.bfloat16)
         )
-        x = torch.randn(rows, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(
+            rows, 256, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
         dy = torch.randn(rows, 512, device=device, dtype=torch.bfloat16)
         y = mod(x)
         y.backward(dy)
@@ -619,18 +615,22 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
     q = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
-    rg = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    rg = torch.randn(
+        1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True
+    )
     rb = torch.randn(1, T, G, device=device, dtype=torch.bfloat16, requires_grad=True)
     A_log = torch.randn(G, device=device, dtype=torch.float32, requires_grad=True)
     dt_bias = torch.randn(G, K, device=device, dtype=torch.float32, requires_grad=True)
-    dout = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16)
+    grad_out = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16)
 
     wd = WarpdriveGQAKDA.Config().build()
     out_wd = wd(q, k, v, rg, rb, A_log, dt_bias, cu_seqlens=cu)
-    out_wd.backward(dout)
+    out_wd.backward(grad_out)
     assert out_wd[0, 288:].abs().max().item() == 0.0
     for tensor in (q, k, v, rg, rb):
-        assert tensor.grad is not None and tensor.grad[0, 288:].abs().max().item() == 0.0
+        assert (
+            tensor.grad is not None and tensor.grad[0, 288:].abs().max().item() == 0.0
+        )
 
     q_r, k_r, v_r, rg_r, rb_r, al_r, dt_r = [
         t.detach().clone().requires_grad_(True)
@@ -639,7 +639,7 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
     out_ref = _reference_wy_gqa_kda(
         q_r[0], k_r[0], v_r[0], rg_r[0], rb_r[0], al_r, dt_r, cu, -5.0
     ).unsqueeze(0)
-    out_ref.backward(dout)
+    out_ref.backward(grad_out)
     assert sqnr_db(out_ref, out_wd) > 40.0
     assert sqnr_db(q_r.grad, q.grad) > 40.0
     assert sqnr_db(rg_r.grad, rg.grad) > 35.0
@@ -709,7 +709,9 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
         lm1 = lm_cfg.build().to(device=device, dtype=torch.bfloat16)
         lm2 = lm_cfg.build().to(device=device, dtype=torch.bfloat16)
         lm2.load_state_dict(lm1.state_dict())
-        h1 = torch.randn(512, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+        h1 = torch.randn(
+            512, 256, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
         h2 = h1.detach().clone().requires_grad_(True)
         lbl = torch.randint(0, 512, (512,), device=device, dtype=torch.int64)
         lbl[:19] = -100
@@ -731,95 +733,6 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
         assert sqnr_db(h1.grad, h2.grad) > (60.0 if wg_only else 50.0)
         assert sqnr_db(lm1.weight.grad, lm2.weight.grad) > 50.0
 
-    # 5. MXFP8RoutedExperts (incl. 0-token expert, strict state_dict, and CUDA Graph).
-    rmoe_cfg = apply_kda_moe_mxfp8(
-        base_cfg,
-        lm_head_mode="full",
-        use_warpdrive_kda=True,
-        fp32_master_weights=False,
-        routed_moe_mxfp8=True,
-    )
-    torch.set_default_dtype(torch.bfloat16)
-    try:
-        m_rmoe = rmoe_cfg.model.build()
-        m_rmoe.init_states(buffer_device=device)
-        m_rmoe.to(device=device)
-    finally:
-        torch.set_default_dtype(torch.float32)
-
-    m_rmoe.load_state_dict(m_base.state_dict(), strict=True)
-    # Verify 0-token expert handling directly on layer 0 MXFP8RoutedExperts.
-    exp_mx = m_rmoe.layers["0"].feed_forward.routed_experts
-    exp_ref = m_base.layers["0"].feed_forward.routed_experts
-    T_e, D_e, K_e, E_e = 128, 256, 2, exp_mx.w13.group_size
-    x_e1 = torch.randn(T_e, D_e, device=device, dtype=torch.bfloat16, requires_grad=True)
-    x_e2 = x_e1.detach().clone().requires_grad_(True)
-    sc_e1 = torch.softmax(torch.randn(T_e, K_e, device=device), dim=-1).requires_grad_(True)
-    sc_e2 = sc_e1.detach().clone().requires_grad_(True)
-    # Route only to experts 1..(E_e-3), leaving expert 0 and the last 2 experts with 0 tokens.
-    eids = torch.randint(1, E_e - 2, (T_e, K_e), device=device, dtype=torch.int64)
-    rmap = torch.zeros((T_e, E_e), device=device, dtype=torch.bool)
-    rmap.scatter_(1, eids, True)
-    dy_e = torch.randn(T_e, D_e, device=device, dtype=torch.bfloat16)
-
-    y_e1 = exp_ref(x_e1, sc_e1, eids, rmap)
-    y_e1.backward(dy_e)
-    # Poison recycled CUDA allocator blocks with NaN so uninitialized 0-token wgrad slices fail.
-    _poison_w13 = torch.full(
-        (E_e, 2 * exp_mx.w2.in_features, D_e),
-        float("nan"),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    _poison_w2 = torch.full(
-        (E_e, D_e, exp_mx.w2.in_features),
-        float("nan"),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    del _poison_w13, _poison_w2
-    y_e2 = exp_mx(x_e2, sc_e2, eids, rmap)
-    y_e2.backward(dy_e)
-    assert torch.isfinite(exp_mx.w13.weight.grad).all()
-    assert torch.isfinite(exp_mx.w2.weight.grad).all()
-    for empty_e in (0, E_e - 2, E_e - 1):
-        assert exp_mx.w13.weight.grad[empty_e].abs().max().item() == 0.0
-        assert exp_mx.w2.weight.grad[empty_e].abs().max().item() == 0.0
-    assert sqnr_db(y_e1, y_e2) > 22.0
-    assert sqnr_db(x_e1.grad, x_e2.grad) > 22.0
-    assert sqnr_db(sc_e1.grad, sc_e2.grad) > 22.0
-    assert sqnr_db(exp_ref.w13.weight.grad, exp_mx.w13.weight.grad) > 22.0
-    assert sqnr_db(exp_ref.w2.weight.grad, exp_mx.w2.weight.grad) > 22.0
-    del y_e1, y_e2, x_e1, x_e2, sc_e1, sc_e2
-    m_rmoe.zero_grad(set_to_none=True)
-
-    # CUDA Graph capture & replay on full routed_moe_mxfp8 model.
-    stream_r = torch.cuda.Stream()
-    stream_r.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream_r):
-        for _ in range(2):
-            m_rmoe.zero_grad(set_to_none=False)
-            out_r = m_rmoe(tokens, pos, meta)
-            loss_r = out_r.float().pow(2).mean()
-            loss_r.backward()
-            del out_r, loss_r
-    torch.cuda.current_stream().wait_stream(stream_r)
-    graph_r = torch.cuda.CUDAGraph()
-    m_rmoe.zero_grad(set_to_none=False)
-    with torch.cuda.graph(graph_r, stream=stream_r):
-        out_rg = m_rmoe(tokens, pos, meta)
-        loss_rg = out_rg.float().pow(2).mean()
-        loss_rg.backward()
-    torch.cuda.synchronize()
-    m_rmoe.zero_grad(set_to_none=False)
-    graph_r.replay()
-    torch.cuda.synchronize()
-    r1 = loss_rg.item()
-    m_rmoe.zero_grad(set_to_none=False)
-    graph_r.replay()
-    torch.cuda.synchronize()
-    assert r1 > 0.0 and r1 == loss_rg.item()
-
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
@@ -827,17 +740,20 @@ def test_kda_moe_mxfp8_and_warpdrive_kda_blackwell_cuda() -> None:
 )
 def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
     """Verify causal_chunk_budget parity and exact anchored QK-Clip propagation."""
+    from torchtitan_recipes.models import kda_moe
+
     from torchtitan.experiments.kda_moe.mxfp8 import (
-        _reference_causal_chunk_budget_gate,
-        _reference_wy_gqa_kda_precomputed_gate,
         apply_kda_moe_mxfp8,
         WarpdriveGQAKDA,
+    )
+    from torchtitan.experiments.kda_moe.mxfp8.warpdrive_kda import (
+        reference_causal_chunk_budget_gate,
+        reference_wy_gqa_kda_precomputed_gate,
     )
     from torchtitan.experiments.kda_moe.stability import (
         apply_kda_gate_clip_step,
         KDAGateClipConfig,
     )
-    from torchtitan_recipes.models import kda_moe
 
     torch.manual_seed(7)
     device = torch.device("cuda")
@@ -856,28 +772,32 @@ def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
     q = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
-    rg = torch.randn(1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True)
+    rg = torch.randn(
+        1, T, G, K, device=device, dtype=torch.bfloat16, requires_grad=True
+    )
     rb = torch.randn(1, T, G, device=device, dtype=torch.bfloat16, requires_grad=True)
     A_log = torch.randn(G, device=device, dtype=torch.float32, requires_grad=True)
     dt_bias = torch.randn(G, K, device=device, dtype=torch.float32, requires_grad=True)
-    dout = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16)
+    grad_out = torch.randn(1, T, H, K, device=device, dtype=torch.bfloat16)
 
     wd_cb = WarpdriveGQAKDA.Config(gate_mode="causal_chunk_budget").build()
     out_cb = wd_cb(q, k, v, rg, rb, A_log, dt_bias, cu_seqlens=cu)
-    out_cb.backward(dout)
+    out_cb.backward(grad_out)
     assert out_cb[0, 288:].abs().max().item() == 0.0
     for tensor in (q, k, v, rg, rb):
-        assert tensor.grad is not None and tensor.grad[0, 288:].abs().max().item() == 0.0
+        assert (
+            tensor.grad is not None and tensor.grad[0, 288:].abs().max().item() == 0.0
+        )
 
     qr, kr, vr, rgr, rbr, alr, dtr = [
         t.detach().clone().requires_grad_(True)
         for t in (q, k, v, rg, rb, A_log, dt_bias)
     ]
-    g_eff, smax_ref = _reference_causal_chunk_budget_gate(rgr[0], alr, dtr, cu, 80.0)
-    out_ref = _reference_wy_gqa_kda_precomputed_gate(
+    g_eff, smax_ref = reference_causal_chunk_budget_gate(rgr[0], alr, dtr, cu, 80.0)
+    out_ref = reference_wy_gqa_kda_precomputed_gate(
         qr[0], kr[0], vr[0], g_eff, rbr[0], cu
     ).unsqueeze(0)
-    out_ref.backward(dout)
+    out_ref.backward(grad_out)
     assert sqnr_db(out_ref, out_cb) > 40.0
     assert sqnr_db(qr.grad, q.grad) > 40.0
     assert sqnr_db(rgr.grad, rg.grad) > 35.0
@@ -892,6 +812,49 @@ def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
     )
     assert wd_cb._gate_monitor_smax_GK is not None
     assert (wd_cb._gate_monitor_smax_GK - smax_ref).abs().max().item() < 1e-3
+
+    # 1b. Packed-QKV parity + tail-NaN safety (RaggedTma clips tail rows without grad_out copy).
+    grad_out_nan = grad_out[0].clone()
+    grad_out_nan[288:] = float("nan")
+    qkv_pack = torch.cat(
+        [
+            q.detach()[0].reshape(T, -1),
+            k.detach()[0].reshape(T, -1),
+            v.detach()[0].reshape(T, -1),
+        ],
+        dim=-1,
+    )
+    for gmode in ("safe_gate", "causal_chunk_budget"):
+        qkv_p = qkv_pack.clone().requires_grad_(True)
+        rg_p = rg.detach()[0].clone().requires_grad_(True)
+        rb_p = rb.detach()[0].clone().requires_grad_(True)
+        al_p = A_log.detach().clone().requires_grad_(True)
+        dt_p = dt_bias.detach().clone().requires_grad_(True)
+        wd_p = WarpdriveGQAKDA.Config(gate_mode=gmode, split=True).build()
+        out_p = wd_p.forward_packed_qkv(
+            qkv_p, H * K, G * K, G * K, K, rg_p, rb_p, al_p, dt_p, cu_seqlens=cu
+        )
+        out_p.backward(grad_out_nan)
+        assert not torch.isnan(out_p).any().item()
+        assert out_p[288:].abs().max().item() == 0.0
+        for grad_t in (qkv_p.grad, rg_p.grad, rb_p.grad, al_p.grad, dt_p.grad):
+            assert grad_t is not None and not torch.isnan(grad_t).any().item()
+        assert qkv_p.grad is not None and qkv_p.grad[288:].abs().max().item() == 0.0
+        assert rg_p.grad is not None and rg_p.grad[288:].abs().max().item() == 0.0
+        assert rb_p.grad is not None and rb_p.grad[288:].abs().max().item() == 0.0
+        if gmode == "causal_chunk_budget":
+            assert sqnr_db(out_cb[0], out_p) > 60.0
+            dqkv_ref = torch.cat(
+                [
+                    q.grad[0].reshape(T, -1),
+                    k.grad[0].reshape(T, -1),
+                    v.grad[0].reshape(T, -1),
+                ],
+                dim=-1,
+            )
+            assert sqnr_db(dqkv_ref, qkv_p.grad) > 55.0
+            assert sqnr_db(rg.grad[0], rg_p.grad) > 55.0
+            assert sqnr_db(rb.grad[0], rb_p.grad) > 55.0
 
     # 2. Exact algebraic verification of anchored per-channel QK-Clip (safe_gate mode):
     #    hot channel retracts to s_tau, anchor s_0 preserved, cold channel & forget_a untouched.
@@ -950,9 +913,7 @@ def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
         clip_cfg = KDAGateClipConfig(
             trigger_thresh=4.0, anchor_pivot=-4.0, a_log_split=0.5, min_gamma=0.1
         )
-        stats = apply_kda_gate_clip_step(
-            [(attn, kern)], clip_cfg, collect_stats=True
-        )
+        stats = apply_kda_gate_clip_step([(attn, kern)], clip_cfg, collect_stats=True)
         assert stats["clip_frac"].item() > 0.0
         # Shared forget_a must never be modified.
         assert torch.equal(attn.forget_a.weight, fa_before)
@@ -999,7 +960,7 @@ def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
         cu_cb = torch.tensor([0, 64], device=device, dtype=torch.int32)
         u_cb = attn_cb.forget_a(x_cb)
         rg_cb = attn_cb.forget_b(u_cb).view(64, 2, 128)
-        _, smax_cb_before = _reference_causal_chunk_budget_gate(
+        _, smax_cb_before = reference_causal_chunk_budget_gate(
             rg_cb, attn_cb.A_log, attn_cb.dt_bias, cu_cb, 80.0
         )
         assert smax_cb_before.max().item() > 64.0
@@ -1016,7 +977,7 @@ def test_kda_gate_clip_and_causal_chunk_budget_invariants() -> None:
         # All channels in both heads were hot -> A_log should decrease cleanly!
         assert (attn_cb.A_log < 1.5).all()
         rg_cb_after = attn_cb.forget_b(u_cb).view(64, 2, 128)
-        _, smax_cb_after = _reference_causal_chunk_budget_gate(
+        _, smax_cb_after = reference_causal_chunk_budget_gate(
             rg_cb_after, attn_cb.A_log, attn_cb.dt_bias, cu_cb, 80.0
         )
         assert smax_cb_after.max().item() <= 64.5

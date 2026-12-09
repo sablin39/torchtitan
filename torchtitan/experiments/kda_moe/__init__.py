@@ -16,7 +16,6 @@ from .mxfp8 import (
     FusedResidualKDAMoEBlock,
     JointMXFP8GroupedKDA,
     KDAGateMode,
-    MXFP8RoutedExperts,
     NativeLocalTokenDispatcher,
     WarpdriveGQAKDA,
 )
@@ -44,7 +43,6 @@ __all__ = [
     "KDAMoEModel",
     "KDAMoEStabilityTrainer",
     "MODEL_FLAVORS",
-    "MXFP8RoutedExperts",
     "NativeLocalTokenDispatcher",
     "NativeWYKDA",
     "QuantileBalancedMoE",

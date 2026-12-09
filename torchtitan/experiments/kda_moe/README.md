@@ -72,6 +72,16 @@ the active PyTorch stream without requiring `cudnn-frontend`:
   biased `Top-(k+1)` selection, `route_norm`, `routing_map_TE`, SMEM
   `tokens_per_expert_E`, and 1,000-bin quantile histograms, paired with a
   stacked single-GEMM `[P*E, T] @ [T, D]` `HiMidLoLinear` narrow `wgrad`.
+- MXFP8 & Warpdrive Blackwell fusions (`csrc/mxfp8_common.cuh`,
+  `csrc/mxfp8_ce.cu`, `csrc/mxfp8_epilogues.cu`, `csrc/moe_dispatch.cu`,
+  orchestrated by `mxfp8/`: `linear.py`, `lm_head.py`, `ffn_moe.py`, `kda.py`,
+  `warpdrive_kda.py`, plus the self-contained `kda_fused/` package:
+  `prefill.py`, `recompute.py`, `bprop.py`, `driver.py`, `csrc/kda_fused_ops.cu`):
+  hardware TMA 2D online-CE -> MXFP8 LM head (`wgrad_only`), fused
+  `GatedRMSNorm -> 2D MXFP8` and single-pass dual-output `SiTU-GLU -> 2D MXFP8`,
+  token-centric `BF16x8` MoE permute/combine with fused residual/shared-expert
+  additions, and model-local tcgen05+TMEM GQA-KDA recurrence with zero-copy
+  packed-QKV prep/post.
 
 The official K3 assets provide a slow TikToken tokenizer rather than the
 `tokenizer.json` required by TorchTitan. The converted tokenizer and source

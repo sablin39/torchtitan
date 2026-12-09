@@ -30,11 +30,11 @@ from torchtitan.trainer import Trainer
 
 from .kernels import GroupedKDA
 from .mxfp8 import (
-    _GATE_MONITOR_RESET_VAL,
-    _WARPDRIVE_CHUNK,
     FusedResidualKDAMoEBlock,
+    GATE_MONITOR_RESET_VAL,
     KDAGateMode,
     NativeLocalTokenDispatcher,
+    WARPDRIVE_CHUNK,
     WarpdriveGQAKDA,
 )
 
@@ -187,13 +187,9 @@ class KDAGateClipConfig:
                 f"anchor_pivot must be non-positive to preserve long memory, got {self.anchor_pivot}."
             )
         if not 0.0 <= self.a_log_split <= 1.0:
-            raise ValueError(
-                f"a_log_split must be in [0, 1], got {self.a_log_split}."
-            )
+            raise ValueError(f"a_log_split must be in [0, 1], got {self.a_log_split}.")
         if not 0.0 < self.min_gamma <= 1.0:
-            raise ValueError(
-                f"min_gamma must be in (0, 1], got {self.min_gamma}."
-            )
+            raise ValueError(f"min_gamma must be in (0, 1], got {self.min_gamma}.")
         if self.clip_every_n_steps < 1:
             raise ValueError(
                 f"clip_every_n_steps must be >= 1, got {self.clip_every_n_steps}."
@@ -222,7 +218,10 @@ def apply_kda_gate_clip_step(
     smax_list: list[torch.Tensor] = []
     sat_list: list[torch.Tensor] = []
     for _attn, kernel in kda_modules:
-        if kernel._gate_monitor_smax_GK is None or kernel._gate_monitor_sat_count is None:
+        if (
+            kernel._gate_monitor_smax_GK is None
+            or kernel._gate_monitor_sat_count is None
+        ):
             return {}
         smax_list.append(kernel._gate_monitor_smax_GK)
         sat_list.append(kernel._gate_monitor_sat_count)
@@ -239,7 +238,7 @@ def apply_kda_gate_clip_step(
 
     L, G, K = smax_LGK.shape
     dev = smax_LGK.device
-    valid_LGK = smax_LGK > (_GATE_MONITOR_RESET_VAL * 0.5)
+    valid_LGK = smax_LGK > (GATE_MONITOR_RESET_VAL * 0.5)
 
     # 2. Single batched [L, G] gather of A_log (384 B for S) instead of L full_tensor() calls.
     a_log_LG = torch.zeros((L, G), dtype=torch.float32, device=dev)
@@ -275,7 +274,7 @@ def apply_kda_gate_clip_step(
     )
 
     if is_chunk_budget:
-        eps_LG1 = torch.clamp(_WARPDRIVE_CHUNK * amp_LG1 * sp_z0, max=0.5 * tau)
+        eps_LG1 = torch.clamp(WARPDRIVE_CHUNK * amp_LG1 * sp_z0, max=0.5 * tau)
         denom_LGK = torch.clamp(smax_LGK.clamp(min=tau) - eps_LG1, min=1e-6)
         raw_gamma_LGK = (tau - eps_LG1) / denom_LGK
     else:
@@ -342,7 +341,9 @@ def apply_kda_gate_clip_step(
                 )
             else:
                 dt_scales.append(
-                    gamma_tilde_L_GK[li, dt_start : dt_start + dt_len].to(dt_local.dtype)
+                    gamma_tilde_L_GK[li, dt_start : dt_start + dt_len].to(
+                        dt_local.dtype
+                    )
                 )
                 dt_shifts.append(
                     bias_shift_L_GK[li, dt_start : dt_start + dt_len].to(dt_local.dtype)
@@ -358,7 +359,7 @@ def apply_kda_gate_clip_step(
 
     # 5. Reset all layer monitors in fused launches.
     torch._foreach_zero_(smax_list)
-    torch._foreach_add_(smax_list, _GATE_MONITOR_RESET_VAL)
+    torch._foreach_add_(smax_list, GATE_MONITOR_RESET_VAL)
     torch._foreach_zero_(sat_list)
 
     if not collect_stats:
@@ -423,11 +424,7 @@ class KDAMoEStabilityTrainer(Trainer):
 
         if clip_cfg is not None and (step % clip_cfg.clip_every_n_steps == 0):
             pctx = self.engine.parallelism_context
-            dp_group = (
-                pctx.get_mesh("dp").get_group()
-                if pctx.dp_enabled
-                else None
-            )
+            dp_group = pctx.get_mesh("dp").get_group() if pctx.dp_enabled else None
             dp_shard_mesh = (
                 pctx.get_optional_mesh("dp_shard") if pctx.dp_shard > 1 else None
             )
@@ -457,7 +454,7 @@ class KDAMoEStabilityTrainer(Trainer):
             ]
             if smax_list:
                 torch._foreach_zero_(smax_list)
-                torch._foreach_add_(smax_list, _GATE_MONITOR_RESET_VAL)
+                torch._foreach_add_(smax_list, GATE_MONITOR_RESET_VAL)
             if sat_list:
                 torch._foreach_zero_(sat_list)
 
@@ -528,15 +525,25 @@ class KDAMoEStabilityTrainer(Trainer):
                     lf = local.float()
                     if bucket is not None:
                         norm_sq[bucket] += lf.pow(2).sum(dtype=torch.float64)
-                        amax_map[bucket] = torch.maximum(amax_map[bucket], lf.abs().max())
+                        amax_map[bucket] = torch.maximum(
+                            amax_map[bucket], lf.abs().max()
+                        )
 
                     # Track SiTU-GLU gate/up alignment cos(w1, w3) (Fishman et al. 2024).
-                    if name.endswith("shared_experts.w13.weight") and lf.ndim == 3 and lf.shape[0] == 2:
+                    if (
+                        name.endswith("shared_experts.w13.weight")
+                        and lf.ndim == 3
+                        and lf.shape[0] == 2
+                    ):
                         cos = F.cosine_similarity(lf[0], lf[1], dim=-1)
                         shared_cos_sum += cos.sum(dtype=torch.float64)
                         shared_cos_cnt += cos.numel()
                         shared_cos_max = torch.maximum(shared_cos_max, cos.max())
-                    elif name.endswith("routed_experts.w13.weight") and lf.ndim == 4 and lf.shape[1] == 2:
+                    elif (
+                        name.endswith("routed_experts.w13.weight")
+                        and lf.ndim == 4
+                        and lf.shape[1] == 2
+                    ):
                         cos = F.cosine_similarity(lf[:, 0], lf[:, 1], dim=-1)
                         routed_cos_sum += cos.sum(dtype=torch.float64)
                         routed_cos_cnt += cos.numel()
@@ -578,10 +585,18 @@ class KDAMoEStabilityTrainer(Trainer):
                     v_min_pos = torch.minimum(v_min_pos, pos.float().min())
 
         def _sum(t: torch.Tensor) -> float:
-            return dist_utils.dist_sum(t, shard_mesh) if shard_mesh is not None else float(t.item())
+            return (
+                dist_utils.dist_sum(t, shard_mesh)
+                if shard_mesh is not None
+                else float(t.item())
+            )
 
         def _max(t: torch.Tensor) -> float:
-            return dist_utils.dist_max(t, shard_mesh) if shard_mesh is not None else float(t.item())
+            return (
+                dist_utils.dist_max(t, shard_mesh)
+                if shard_mesh is not None
+                else float(t.item())
+            )
 
         def _min(t: torch.Tensor) -> float:
             if shard_mesh is not None:
@@ -590,16 +605,22 @@ class KDAMoEStabilityTrainer(Trainer):
 
         metrics: dict[str, Any] = {}
         for k in norm_sq:
-            metrics[f"stability/weight_norm/{k}"] = math.sqrt(max(_sum(norm_sq[k]), 0.0))
+            metrics[f"stability/weight_norm/{k}"] = math.sqrt(
+                max(_sum(norm_sq[k]), 0.0)
+            )
             metrics[f"stability/weight_amax/{k}"] = _max(amax_map[k])
 
         sc_cnt = _sum(shared_cos_cnt)
         if sc_cnt > 0:
-            metrics["stability/situ_cos_align/shared_mean"] = _sum(shared_cos_sum) / sc_cnt
+            metrics["stability/situ_cos_align/shared_mean"] = (
+                _sum(shared_cos_sum) / sc_cnt
+            )
             metrics["stability/situ_cos_align/shared_max"] = _max(shared_cos_max)
         rc_cnt = _sum(routed_cos_cnt)
         if rc_cnt > 0:
-            metrics["stability/situ_cos_align/routed_mean"] = _sum(routed_cos_sum) / rc_cnt
+            metrics["stability/situ_cos_align/routed_mean"] = (
+                _sum(routed_cos_sum) / rc_cnt
+            )
             metrics["stability/situ_cos_align/routed_max"] = _max(routed_cos_max)
 
         al_cnt = _sum(a_log_cnt)
@@ -610,7 +631,9 @@ class KDAMoEStabilityTrainer(Trainer):
             metrics["stability/kda/dt_bias_amax"] = _max(dt_bias_amax)
 
         if bias_ranges:
-            metrics["stability/moe/bias_range_mean"] = sum(bias_ranges) / len(bias_ranges)
+            metrics["stability/moe/bias_range_mean"] = sum(bias_ranges) / len(
+                bias_ranges
+            )
             metrics["stability/moe/bias_range_max"] = max(bias_ranges)
             metrics["stability/moe/bias_std_max"] = max(bias_stds)
 
@@ -623,13 +646,21 @@ class KDAMoEStabilityTrainer(Trainer):
                 metrics["stability/optim/v_min_nonzero"] = min_v
 
         if clip_stats:
-            metrics["stability/kda/gate_smax_max"] = float(clip_stats["smax_max"].item())
-            metrics["stability/kda/gate_smax_p99"] = float(clip_stats["smax_p99"].item())
-            metrics["stability/kda/gate_clip_frac"] = float(clip_stats["clip_frac"].item())
+            metrics["stability/kda/gate_smax_max"] = float(
+                clip_stats["smax_max"].item()
+            )
+            metrics["stability/kda/gate_smax_p99"] = float(
+                clip_stats["smax_p99"].item()
+            )
+            metrics["stability/kda/gate_clip_frac"] = float(
+                clip_stats["clip_frac"].item()
+            )
             metrics["stability/kda/gate_clip_gamma_min"] = float(
                 clip_stats["clip_gamma_min"].item()
             )
-            metrics["stability/kda/gate_sat_count"] = float(clip_stats["sat_count"].item())
+            metrics["stability/kda/gate_sat_count"] = float(
+                clip_stats["sat_count"].item()
+            )
         elif kda_modules:
             smax_vals = [
                 k._gate_monitor_smax_GK
@@ -648,14 +679,16 @@ class KDAMoEStabilityTrainer(Trainer):
                     dp_grp = pctx.get_mesh("dp").get_group()
                     dist.all_reduce(smax_all, op=dist.ReduceOp.MAX, group=dp_grp)
                     dist.all_reduce(sat_all, op=dist.ReduceOp.SUM, group=dp_grp)
-                valid = smax_all > (_GATE_MONITOR_RESET_VAL * 0.5)
+                valid = smax_all > (GATE_MONITOR_RESET_VAL * 0.5)
                 if valid.any():
                     finite = smax_all[valid]
                     metrics["stability/kda/gate_smax_max"] = float(finite.max().item())
                     metrics["stability/kda/gate_smax_p99"] = float(
                         torch.quantile(finite, 0.99).item()
                     )
-                    metrics["stability/kda/gate_sat_count"] = float(sat_all.sum().item())
+                    metrics["stability/kda/gate_sat_count"] = float(
+                        sat_all.sum().item()
+                    )
             for _a, k in kda_modules:
                 k.reset_gate_monitors()
 

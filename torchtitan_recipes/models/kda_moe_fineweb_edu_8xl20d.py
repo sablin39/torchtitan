@@ -242,7 +242,6 @@ def _fineweb_edu_mxfp8(
     lm_head_mode: LMHeadMXFP8Mode = "wgrad_only",
     use_warpdrive_kda: bool = True,
     fp32_master_weights: bool = True,
-    routed_moe_mxfp8: bool = False,
     **kwargs,
 ) -> Trainer.Config:
     config = _fineweb_edu(**kwargs)
@@ -251,7 +250,6 @@ def _fineweb_edu_mxfp8(
         lm_head_mode=lm_head_mode,
         use_warpdrive_kda=use_warpdrive_kda,
         fp32_master_weights=fp32_master_weights,
-        routed_moe_mxfp8=routed_moe_mxfp8,
     )
 
 
@@ -262,16 +260,10 @@ def _fineweb_edu_mxfp8(
 kda_moe_s_mxfp8 = partial(_fineweb_edu_mxfp8)
 kda_moe_s_mxfp8_swanlab = partial(_fineweb_edu_mxfp8, swanlab=True)
 
-# Adds static-shape 128-padded fused MXFP8 Routed MoE (inherits wgrad_only LM head).
-kda_moe_s_mxfp8_routed_moe = partial(_fineweb_edu_mxfp8, routed_moe_mxfp8=True)
-kda_moe_s_mxfp8_routed_moe_swanlab = partial(
-    _fineweb_edu_mxfp8, routed_moe_mxfp8=True, swanlab=True
-)
-
 
 def _fineweb_edu_16k_wsd_baseline(
     *,
-    precision_mode: Literal["bf16_fused", "mxfp8", "mxfp8_routed_moe"] = "bf16_fused",
+    precision_mode: Literal["bf16_fused", "mxfp8"] = "bf16_fused",
     gate_mode: KDAGateMode = "safe_gate",
     gate_clip: KDAGateClipConfig | None = None,
     seq_len: int = 16_384,
@@ -337,14 +329,6 @@ def _fineweb_edu_16k_wsd_baseline(
             gate_mode=gate_mode,
             gate_sat_thresh=gate_sat_thresh,
         )
-    elif precision_mode == "mxfp8_routed_moe":
-        config = apply_kda_moe_mxfp8(
-            config,
-            routed_moe_mxfp8=True,
-            fp32_master_weights=True,
-            gate_mode=gate_mode,
-            gate_sat_thresh=gate_sat_thresh,
-        )
     else:
         raise ValueError(f"Unsupported precision_mode: {precision_mode}")
 
@@ -368,12 +352,6 @@ kda_moe_s_mxfp8_16k_baseline = partial(
 )
 kda_moe_s_mxfp8_16k_baseline_swanlab = partial(
     _fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8", swanlab=True
-)
-kda_moe_s_mxfp8_routed_moe_16k_baseline = partial(
-    _fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8_routed_moe"
-)
-kda_moe_s_mxfp8_routed_moe_16k_baseline_swanlab = partial(
-    _fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8_routed_moe", swanlab=True
 )
 
 # Stabilized 16K MXFP8 dense + BF16 routed-MoE recipes with anchored KDA gate clipping.

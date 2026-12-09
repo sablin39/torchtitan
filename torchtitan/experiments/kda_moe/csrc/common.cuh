@@ -234,6 +234,22 @@ __device__ __forceinline__ void situ_bwd_val(
   }
 }
 
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float half_warp_sum_f32(float v) {
+#pragma unroll
+  for (int mask = 8; mask > 0; mask >>= 1) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+  }
+  return v;
+}
+
 // Binary search document index d in [0, num_docs) such that
 // cu_seqlens[d] <= token_idx < cu_seqlens[d + 1].
 __device__ __forceinline__ int find_doc_id(const int32_t* __restrict__ cu,
