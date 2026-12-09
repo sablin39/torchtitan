@@ -6,9 +6,11 @@
 
 """Storage adapters for Grain datasets."""
 
+import gc
 import glob
 import json
 import pickle
+import time
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -238,10 +240,35 @@ class _HuggingFaceCursorIterator(grain.DatasetIterator):
         self._shuffle = shuffle
         self._epoch = 0
         self._initial_state = dataset.state_dict()
-        self._iterator = iter(dataset)
+        self._iterator: Any | None = iter(dataset)
         self._pending_hf_state: bytes | None = None
 
+    def _close_hf_iterator(self) -> None:
+        iterator = self._iterator
+        self._iterator = None
+        if iterator is not None and hasattr(iterator, "close"):
+            was_suspended = getattr(iterator, "gi_frame", None) is not None
+            iterator.close()
+            del iterator
+            if was_suspended:
+                # TODO(https://github.com/apache/arrow/issues/45214): PyArrow 25.x
+                # Parquet dataset scanner threads can deadlock or abort on GIL
+                # release if a suspended streaming generator's fragment is only
+                # collected during Py_FinalizeEx() (datasets only runs its gc
+                # workaround for pyarrow <= 24.0.0). Collect and drain briefly
+                # while Python is live.
+                gc.collect()
+                time.sleep(0.2)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._close_hf_iterator()
+        super().close()
+
     def __next__(self) -> dict[str, Any]:
+        if self._closed or self._iterator is None:
+            raise ValueError("Attempting to use a closed iterator.")
         try:
             row = next(self._iterator)
         except StopIteration:
@@ -281,6 +308,7 @@ class _HuggingFaceCursorIterator(grain.DatasetIterator):
             raise ValueError(
                 "Hugging Face streaming checkpoint state must be opaque bytes"
             )
+        self._close_hf_iterator()
         self._dataset.load_state_dict(pickle.loads(hf_state))
         self._iterator = iter(self._dataset)
         # HF applies the restored cursor lazily on the next read. Packers can

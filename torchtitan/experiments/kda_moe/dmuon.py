@@ -303,4 +303,9 @@ class DMuonTrainer(Trainer):
                 raise ValueError(
                     "KDA dMuon checkpointing requires serialization of dedicated matrices."
                 )
+            if self.parallelism.fsdp_defer_gradient_reduction:
+                raise ValueError(
+                    "KDA dMuon requires an accumulation trainer that disables "
+                    "reduction for dedicated matrices as well as FSDP."
+                )
             Trainer.Config.__post_init__(self)

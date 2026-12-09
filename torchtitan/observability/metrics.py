@@ -330,6 +330,90 @@ class MLFlowLogger(BaseLogger):
             self.owns_run = False
 
 
+class SwanLabLogger(BaseLogger):
+    """Logger implementation for SwanLab."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseLogger.Config):
+        # SwanLab tracks one experiment run per training job, so only the metrics rank logs.
+        metrics_rank_only: ClassVar[bool] = True
+
+        def __post_init__(self) -> None:
+            # Validate on every rank before selecting the rank that starts a run.
+            try:
+                import swanlab  # noqa: F401
+            except ModuleNotFoundError as error:
+                if error.name != "swanlab":
+                    raise
+                raise ModuleNotFoundError(
+                    "SwanLab logging requires the optional swanlab package. "
+                    "Install it with pip install swanlab.",
+                    name="swanlab",
+                ) from error
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        log_dir: str,
+        config_dict: dict[str, Any] | None = None,
+        tag: str | None = None,
+    ):
+        import swanlab
+
+        self.swanlab = swanlab
+        self.tag = tag
+        if swanlab.has_run():
+            run = swanlab.get_run()
+            assert run is not None
+            self.owns_run = False
+            if config_dict is not None:
+                run.config.update(config_dict)
+        else:
+            self.owns_run = True
+            effective_log_dir = (
+                None
+                if os.getenv("SWANLAB_LOG_DIR") or os.getenv("SWANLAB_LOGDIR")
+                else log_dir
+            )
+            if effective_log_dir is not None:
+                os.makedirs(effective_log_dir, exist_ok=True)
+            project = (
+                None
+                if os.getenv("SWANLAB_PROJECT_NAME") or os.getenv("SWANLAB_PROJ_NAME")
+                else "torchtitan"
+            )
+            init_settings = (
+                None
+                if os.getenv("SWANLAB_INTERACTIVE")
+                else swanlab.Settings(interactive=False)
+            )
+            run = swanlab.init(
+                project=project,
+                log_dir=effective_log_dir,
+                config=config_dict,
+                settings=init_settings,
+            )
+        self.run = run
+        logger.info("SwanLab logging enabled")
+
+    def log(self, metrics: dict[str, Any], step: int) -> None:
+        swanlab_metrics = {
+            (key if self.tag is None else f"{self.tag}/{key}"): value
+            for key, value in metrics.items()
+        }
+        self.run.log(swanlab_metrics, step=step)
+
+    def close(self) -> None:
+        if self.owns_run:
+            _, exc, _ = sys.exc_info()
+            if exc is not None:
+                self.run.finish(state="crashed", error=f"{type(exc).__name__}: {exc}")
+            else:
+                self.run.finish(state="success")
+            self.owns_run = False
+
+
 def _is_v_schedule(pp_schedule: str) -> bool:
     # V schedules put the last stage, which computes the loss, on pp rank 0.
     # Keep in sync with _get_pp_rank_to_stage_indices_mapping in pipeline_parallel.py.
@@ -403,7 +487,7 @@ class MetricsProcessor(Configurable):
     """Metrics processor to processes the metrics and log metrics.
 
     The current MetricsProcessor log some metrics to STDOUT and some metrics to
-    TensorBoard, WandB, or MLflow.
+    TensorBoard, WandB, MLflow, or SwanLab.
 
     Args:
         config (Config): Metrics configuration.

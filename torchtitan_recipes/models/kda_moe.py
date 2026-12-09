@@ -22,7 +22,7 @@ from torchtitan.components.optim import (
 from torchtitan.config import DebugConfig, derive, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
-from torchtitan.experiments.kda_moe import build_model_config
+from torchtitan.experiments.kda_moe import apply_kda_moe_mxfp8, build_model_config
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
@@ -152,6 +152,11 @@ def _kda_moe(
 kda_moe_s = partial(_kda_moe, "S")
 kda_moe_m = partial(_kda_moe, "M")
 kda_moe_l = partial(_kda_moe, "L")
+
+
+def kda_moe_s_mxfp8(*args, **kwargs) -> Trainer.Config:
+    """KDA MoE S with dense CuTeDSL MXFP8, Warpdrive KDA, and FP32 master weights."""
+    return apply_kda_moe_mxfp8(kda_moe_s(*args, **kwargs))
 
 
 def kda_moe_debugmodel(

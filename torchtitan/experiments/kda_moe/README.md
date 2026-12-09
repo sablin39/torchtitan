@@ -164,6 +164,47 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 \
   ./run_train.sh --output-dir outputs/kda_moe_s_4xl20d
 ```
 
+### Eight-GPU FineWeb-Edu training on L20D
+
+`torchtitan_recipes.models.kda_moe_fineweb_edu_8xl20d` reads the local
+`/open_data/valeria/text_datasets/fineweb-edu/sample/350BT/*.parquet` files.
+The default `kda_moe_s` recipe uses AdamW with eight-way FSDP
+(`fsdp_reshard_after_forward="never"`), 163,840 packed tokens per rank per
+update (1.31M global tokens), no activation recomputation, `loss_num_chunks=8`,
+CUDA graph capture for forward/backward and fused AdamW, `metrics.log_freq=25`
+to overlap CPU batch preparation with GPU graph replay, and
+`num_prefetch_microbatches=8`. It keeps two checkpoints and saves every 100
+updates with pinned-memory staging.
+
+On this eight-L20D host (267.69 GiB/GPU), warmed throughput over 25 replay
+updates (steps 26-50):
+
+| Config | Global tokens/step | Recomputation | Peak GiB/GPU | Warmed tok/s/GPU (8-GPU total) |
+| --- | ---: | --- | ---: | ---: |
+| `kda_moe_s` (default, 160K x 1, chunks=8) | 1,310,720 | Disabled (`None`) | 250.03 (93.4%) | 199,842 (1.60M) |
+| `kda_moe_s_1m` (128K x 1, chunks=4) | 1,048,576 | Disabled (`None`) | 211.23 (78.9%) | 192,559 (1.54M) |
+| `kda_moe_s_max_tps` (160K x 2, defer reduce) | 2,621,440 | Disabled (`None`) | 255.27 (95.4%) | 201,809 (1.61M) |
+
+Moving from `log_freq=1` + `reshard="default"` at 128K (145,398 tok/s/GPU,
+~77% GPU busy due to a ~200 ms/step CPU/sync bubble) to `kda_moe_s` raised
+GPU busy time to 99.1% and increased throughput by +37.4% (+38.8% with
+`kda_moe_s_max_tps`). Selective `*routed_experts.w13.*` recomputation at 256K
+(2.10M global) reached 192,685 tok/s/GPU (252.54 GiB), while 176K without
+recomputation OOMed by 3.44 GiB.
+
+```bash
+git switch kda_moe_dmuon
+./torchtitan_recipes/models/launch_kda_moe_fineweb_edu.sh
+```
+
+Set `KDA_CONFIG=kda_moe_s_1m` (1.05M global batch) or
+`KDA_CONFIG=kda_moe_s_max_tps` (2.62M global batch) to select the other AdamW
+operating points, `KDA_SWANLAB=1` (or `kda_moe_s_swanlab` /
+`kda_moe_s_dmuon_swanlab`) to log metrics to SwanLab alongside TensorBoard, or
+`KDA_OUTPUT_DIR=...` to resume from a checkpoint.
+The launcher uses `.venv`, all eight GPUs, and a timestamped output directory
+by default. TensorBoard and `resolved_config.json` are written there.
+
 ### Throughput and recomputation on L20D
 
 With uniform `2:1` state-shared GQA-KDA (`H_kv = 4 / 6 / 8`), 256-aligned SM100

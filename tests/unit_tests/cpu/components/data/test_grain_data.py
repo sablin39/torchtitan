@@ -349,6 +349,25 @@ def test_hf_cursor_state_after_restore(shuffle, num_consumed):
         restored.close()
 
 
+def test_hf_cursor_close_closes_underlying_generator():
+    iterator = _HuggingFaceCursorIterator(
+        _hf_sharded_rows(),
+        repeat=True,
+        shuffle=False,
+    )
+    next(iterator)
+    inner = iterator._iterator
+    assert inner is not None and getattr(inner, "gi_frame", None) is not None
+
+    iterator.close()
+    assert iterator._iterator is None
+    assert getattr(inner, "gi_frame", None) is None
+    # Idempotent second close and explicit error on subsequent reads.
+    iterator.close()
+    with pytest.raises(ValueError, match="closed"):
+        next(iterator)
+
+
 def test_hf_cursor_keeps_restored_state_after_failed_read():
     original = _HuggingFaceCursorIterator(
         _hf_sharded_rows(), repeat=True, shuffle=False

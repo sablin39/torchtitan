@@ -60,6 +60,7 @@ _CSRC_SOURCES = (
     "quantile_router.cu",
     "ffn_dual_situ.cu",
     "kda_wy_gqa.cu",
+    "mxfp8_fused.cu",
 )
 _NATIVE_MOD_CACHE: dict[tuple[int, int], Any] = {}
 _WY_CKPT_CHUNK = 16
@@ -529,6 +530,54 @@ class GroupedInnerKDA(InnerKDA):
             dt_bias_HK,
             cu_seqlens=cu_seqlens,
             routing=routing,
+        )
+        return output_1THV.squeeze(0)
+
+    def forward_packed_qkv(
+        self,
+        mixed_qkv_TC: torch.Tensor,
+        q_channels: int,
+        k_channels: int,
+        v_channels: int,
+        raw_gate_TGK: torch.Tensor,
+        raw_beta_TG: torch.Tensor,
+        conv_q_weight_C1W: torch.Tensor,
+        conv_k_weight_C1W: torch.Tensor,
+        conv_v_weight_C1W: torch.Tensor,
+        A_log_G: torch.Tensor,
+        dt_bias_GK: torch.Tensor,
+        *,
+        attention_metadata: LinearAttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        """Zero-copy fast path accepting already-contiguous packed [q, k, v]."""
+        cu_seqlens = (
+            attention_metadata.varlen.cu_seq_q
+            if attention_metadata is not None and attention_metadata.varlen is not None
+            else None
+        )
+        conv_weight_C1W = torch.cat(
+            (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W),
+            dim=0,
+        )
+        conv_output_1TC = self.short_convolution(
+            mixed_qkv_TC.unsqueeze(0),
+            conv_weight_C1W,
+            cu_seqlens=cu_seqlens,
+            routing=None,
+        )
+        q_1TC, k_1TC, v_1TC = conv_output_1TC.split(
+            [q_channels, k_channels, v_channels], dim=-1
+        )
+        output_1THV = self.kda_core(
+            q_1TC.unflatten(-1, (-1, self.head_dim)),
+            k_1TC.unflatten(-1, (-1, self.head_dim)),
+            v_1TC.unflatten(-1, (-1, self.head_dim)),
+            raw_gate_TGK.unsqueeze(0),
+            raw_beta_TG.unsqueeze(0),
+            A_log_G,
+            dt_bias_GK,
+            cu_seqlens=cu_seqlens,
+            routing=None,
         )
         return output_1THV.squeeze(0)
 

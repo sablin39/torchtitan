@@ -60,6 +60,7 @@ replace-imports-with-any = [
     "torchao.*", "torchft", "torchvision.*", "deep_ep.*", "jinja2.*", "batch_invariant_ops", "verifiers.*", # optional dependencies
     "dist_moe", "dist_moe.*", # optional dependency without Pyrefly stubs
     "mlflow", "mlflow.*", # optional dependency
+    "swanlab", "swanlab.*", # optional dependency
     # torch_remat is required, but does not publish Pyrefly stubs.
     "torch_remat",
 ]

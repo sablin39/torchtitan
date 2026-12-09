@@ -3,7 +3,7 @@ We support automatically collecting metrics such as
 2. Memory metrics to measure max VRAM consumption and the number of OOMs
 3. Timing metrics to measure data loading bottlenecks
 
-Those metrics can then be visualized in a TensorBoard, W&B, or MLflow dashboard.
+Those metrics can then be visualized in a TensorBoard, W&B, MLflow, or SwanLab dashboard.
 
 ## TensorBoard
 
@@ -49,6 +49,18 @@ Install the optional tracking client with `pip install mlflow-skinny`
 Add `MLFlowLogger.Config()` to `metrics.loggers` in your recipe and set `MLFLOW_TRACKING_URI`
 and `MLFLOW_EXPERIMENT_NAME` to select the tracking server and experiment.
 
+## SwanLab
+
+Install the optional tracking client with `pip install swanlab` and authenticate
+with `swanlab login` (or set `SWANLAB_API_KEY`; set `SWANLAB_MODE=offline` for
+offline local recording).
+
+Add `SwanLabLogger.Config()` to `metrics.loggers` in your recipe (or pass
+`--override torchtitan_recipes.overrides.swanlab_logging.swanlab_logging` on the
+CLI). Set `SWANLAB_PROJECT_NAME` (or `SWANLAB_PROJ_NAME`) to select the project;
+the default is `torchtitan`. Local run files default to the metrics `log_dir`
+unless `SWANLAB_LOG_DIR` (or `SWANLAB_LOGDIR`) is set.
+
 ## Configure metric exporters
 
 ```python
@@ -66,8 +78,8 @@ metrics = MetricsProcessor.Config(
 Loggers are built and called in list order. An empty list disables metric
 export while preserving console reporting. The supervised processor writes
 files under `dump_folder/save_tb_folder`; `save_for_all_ranks=True` exports
-from every rank, except MLflow always uses the rank that owns the loss.
-Logger construction errors propagate to the caller.
+from every rank, except MLflow and SwanLab always use the rank that owns the
+loss. Logger construction errors propagate to the caller.
 
 Custom exporters subclass `BaseLogger`, define a nested
 `Config(BaseLogger.Config)`, and implement `log(metrics, step)` and `close()`.
