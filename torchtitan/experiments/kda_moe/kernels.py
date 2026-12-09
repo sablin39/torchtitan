@@ -124,6 +124,7 @@ def load_native_kernels(device: torch.device | None = None) -> Any:
                     "--expt-relaxed-constexpr",
                     f"-gencode=arch={gencode}",
                 ],
+                extra_ldflags=["-lcuda"],
             )
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -565,6 +566,19 @@ class GroupedInnerKDA(InnerKDA):
             cu_seqlens=cu_seqlens,
             routing=None,
         )
+        if hasattr(self.kernel, "forward_packed_qkv"):
+            return self.kernel.forward_packed_qkv(
+                conv_output_1TC.squeeze(0),
+                q_channels,
+                k_channels,
+                v_channels,
+                self.head_dim,
+                raw_gate_TGK,
+                raw_beta_TG,
+                A_log_G,
+                dt_bias_GK,
+                cu_seqlens=cu_seqlens,
+            )
         q_1TC, k_1TC, v_1TC = conv_output_1TC.split(
             [q_channels, k_channels, v_channels], dim=-1
         )
@@ -1067,6 +1081,7 @@ class _StackedHiMidLoFunction(torch.autograd.Function):
         input_TD: torch.Tensor,
         weight: torch.Tensor,
         num_pieces: int,
+        dx_slot: list[torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
         weight_OD = weight.flatten(0, -2)
         ctx.weight_shape = weight.shape
@@ -1076,6 +1091,7 @@ class _StackedHiMidLoFunction(torch.autograd.Function):
             and not is_in_batch_invariant_mode()
         )
         ctx.num_pieces = num_pieces
+        ctx.dx_slot = dx_slot
         ctx.save_for_backward(input_TD, weight_OD)
         if ctx.use_bf16_gemm:
             return torch.mm(input_TD, weight_OD.T, out_dtype=torch.float32)
@@ -1085,7 +1101,7 @@ class _StackedHiMidLoFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_output_TO: torch.Tensor):  # pyrefly: ignore[bad-override]
         input_TD, weight_OD = ctx.saved_tensors
-        needs_grad_input, needs_grad_weight, _ = ctx.needs_input_grad
+        needs_grad_input, needs_grad_weight = ctx.needs_input_grad[:2]
         grad_output_TO = grad_output_TO.float()
 
         if not ctx.use_bf16_gemm:
@@ -1099,16 +1115,22 @@ class _StackedHiMidLoFunction(torch.autograd.Function):
                 if needs_grad_weight
                 else None
             )
-            return grad_in, grad_w, None
+            return grad_in, grad_w, None, None
 
         stacked_T_PO = _split_fp32_to_bf16_pieces(grad_output_TO, ctx.num_pieces)
         out_features, in_features = weight_OD.shape
 
         grad_input_TD = None
         if needs_grad_input:
-            grad_input_TD = torch.mm(
-                stacked_T_PO, torch.cat([weight_OD] * ctx.num_pieces, dim=0)
-            )
+            w_cat = torch.cat([weight_OD] * ctx.num_pieces, dim=0)
+            if ctx.dx_slot is not None and ctx.dx_slot[0] is not None:
+                torch.addmm(ctx.dx_slot[0], stacked_T_PO, w_cat, out=ctx.dx_slot[0])
+            else:
+                dx = torch.mm(stacked_T_PO, w_cat)
+                if ctx.dx_slot is not None:
+                    ctx.dx_slot[0] = dx
+                else:
+                    grad_input_TD = dx
 
         grad_weight_OD = None
         if needs_grad_weight:
@@ -1118,7 +1140,7 @@ class _StackedHiMidLoFunction(torch.autograd.Function):
             ).view(ctx.num_pieces, out_features, in_features)
             grad_weight_OD = pieces_POD.sum(dim=0).view(ctx.weight_shape)
 
-        return grad_input_TD, grad_weight_OD, None
+        return grad_input_TD, grad_weight_OD, None, None
 
 
 class StackedHiMidLoLinear(HiMidLoLinear):
@@ -1128,19 +1150,25 @@ class StackedHiMidLoLinear(HiMidLoLinear):
     class Config(HiMidLoLinear.Config):
         pass
 
+    _pending_dx_slot: list[torch.Tensor | None] | None = None
+
     def _linear(
         self,
         input: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        dx_slot = self._pending_dx_slot
+        self._pending_dx_slot = None
         input_2d = input.reshape(-1, input.shape[-1])
         if (
             not isinstance(input, DTensor)
             and not isinstance(weight, DTensor)
             and input_2d.shape[0] >= weight.flatten(0, -2).shape[0]
         ):
-            output = _StackedHiMidLoFunction.apply(input_2d, weight, self.num_pieces)
+            output = _StackedHiMidLoFunction.apply(
+                input_2d, weight, self.num_pieces, dx_slot
+            )
             output = output.reshape(*input.shape[:-1], -1)
             return output if bias is None else output + bias.flatten().float()
         return super()._linear(input, weight, bias)

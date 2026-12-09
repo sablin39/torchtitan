@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <tvm/ffi/container/tensor.h>
@@ -80,6 +81,36 @@ inline void require_contiguous(const tvm::ffi::TensorView& tensor,
   }
 }
 
+inline CUtensorMap make_tma_2d_map(
+    void* ptr,
+    CUtensorMapDataType dtype,
+    uint64_t dim_inner,
+    uint64_t dim_outer,
+    uint64_t outer_stride_bytes,
+    uint32_t box_inner = 128,
+    uint32_t box_outer = 128) {
+  CUtensorMap map{};
+  const uint64_t gdim[2] = {dim_inner, dim_outer};
+  const uint64_t gstr[1] = {outer_stride_bytes};
+  const uint32_t bdim[2] = {box_inner, box_outer};
+  const uint32_t estr[2] = {1u, 1u};
+  const CUresult res = cuTensorMapEncodeTiled(
+      &map,
+      dtype,
+      2,
+      ptr,
+      gdim,
+      gstr,
+      bdim,
+      estr,
+      CU_TENSOR_MAP_INTERLEAVE_NONE,
+      CU_TENSOR_MAP_SWIZZLE_NONE,
+      CU_TENSOR_MAP_L2_PROMOTION_NONE,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  require(res == CUDA_SUCCESS, "kda_moe: cuTensorMapEncodeTiled failed");
+  return map;
+}
+
 inline void require_same_device(const tvm::ffi::TensorView& a,
                                 const tvm::ffi::TensorView& b) {
   require(a.device().device_type == b.device().device_type &&
@@ -116,25 +147,34 @@ __device__ __forceinline__ void store_bf16x4(__nv_bfloat16* dst,
 
 __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* src,
                                             float (&dst)[8]) {
-  const BF16x8 packed = *reinterpret_cast<const BF16x8*>(src);
+  const uint4 packed = *reinterpret_cast<const uint4*>(src);
+  const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&packed);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    dst[i] = __bfloat162float(packed.values[i]);
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(p[i]);
+    dst[2 * i] = f.x;
+    dst[2 * i + 1] = f.y;
   }
 }
 
 __device__ __forceinline__ void store_bf16x8(__nv_bfloat16* dst,
                                              const float (&src)[8]) {
-  BF16x8 packed;
+  __nv_bfloat162 p[4];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    packed.values[i] = __float2bfloat16_rn(src[i]);
+  for (int i = 0; i < 4; ++i) {
+    p[i] = __float22bfloat162_rn(make_float2(src[2 * i], src[2 * i + 1]));
   }
-  *reinterpret_cast<BF16x8*>(dst) = packed;
+  *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(p);
 }
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
   return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float ptx_exp2_approx(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
 }
 
 __device__ __forceinline__ float ptx_tanh_approx(float x) {

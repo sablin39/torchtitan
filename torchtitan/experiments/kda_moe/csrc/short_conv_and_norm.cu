@@ -532,7 +532,7 @@ __global__ __launch_bounds__(kNormBlockThreads) void gated_rms_norm_128_fwd_kern
     float y[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      y[i] = (x[i] * rstd * w[i]) * fast_sigmoid(g[i]);
+      y[i] = (x[i] * rstd * w[i]) * ptx_sigmoid_approx(g[i]);
     }
     store_bf16x8(output + off, y);
   }
@@ -573,7 +573,7 @@ __global__ __launch_bounds__(kNormBlockThreads) void gated_rms_norm_128_bwd_kern
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       norm_x[i] = x[i] * rstd;
-      const float s = fast_sigmoid(g[i]);
+      const float s = ptx_sigmoid_approx(g[i]);
       const float gs = dy[i] * s;
       scaled_dy[i] = gs * w[i];
       dot += norm_x[i] * scaled_dy[i];

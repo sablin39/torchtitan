@@ -46,6 +46,10 @@ FINEWEB_EDU_PATH = Path("/open_data/valeria/text_datasets/fineweb-edu/sample/350
 FINEWEB_EDU_HELDOUT_SHARD = "016_00001.parquet"
 
 
+def _is_not_none(sample) -> bool:
+    return sample is not None
+
+
 def _fineweb_edu_train_files(*, exclude_heldout: bool = False) -> str | list[str]:
     if not FINEWEB_EDU_PATH.is_dir():
         raise ValueError(f"FineWeb-Edu directory does not exist: {FINEWEB_EDU_PATH}")
@@ -110,7 +114,7 @@ def _fineweb_edu(
             },
         ),
         processor=TextProcessor.Config(),
-        post_filters=(lambda sample: sample is not None,),
+        post_filters=(_is_not_none,),
     )
     config.dataloader = replace(
         config.dataloader,
@@ -118,6 +122,7 @@ def _fineweb_edu(
         shuffle=True,
         streaming_shuffle_buffer_size=1_000,
         num_prefetch_microbatches=num_prefetch_microbatches,
+        use_multiprocess_prefetch=True,
     )
     config.metrics.log_freq = log_freq
     loggers: list[BaseLogger.Config] = [TensorBoardLogger.Config()]
@@ -352,11 +357,15 @@ def _fineweb_edu_16k_wsd_baseline(
 
 
 # 52.43B-token 16K-context WSD baselines (matched FP32 master weights / BF16 moments).
-kda_moe_s_bf16_16k_baseline = partial(_fineweb_edu_16k_wsd_baseline, precision_mode="bf16_fused")
+kda_moe_s_bf16_16k_baseline = partial(
+    _fineweb_edu_16k_wsd_baseline, precision_mode="bf16_fused"
+)
 kda_moe_s_bf16_16k_baseline_swanlab = partial(
     _fineweb_edu_16k_wsd_baseline, precision_mode="bf16_fused", swanlab=True
 )
-kda_moe_s_mxfp8_16k_baseline = partial(_fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8")
+kda_moe_s_mxfp8_16k_baseline = partial(
+    _fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8"
+)
 kda_moe_s_mxfp8_16k_baseline_swanlab = partial(
     _fineweb_edu_16k_wsd_baseline, precision_mode="mxfp8", swanlab=True
 )

@@ -2379,3 +2379,88 @@ def test_aligned_packing_preserves_tokens_and_checkpoint(tmp_path, capacity):
         assert (np.flatnonzero(row.positions == 0) % 4 == 0).all()
         assert (row.labels[row.padding_mask] == IGNORE_INDEX).all()
         assert len(row.input_ids) == 16
+
+
+def test_loader_multiprocess_prefetch_matches_inproc_and_resumes(tmp_path):
+    """Guard /dev/shm subprocess prefetch parity, checkpoint resume, and clean close."""
+    path = tmp_path / "mp_prefetch.jsonl"
+    write_jsonl(
+        path,
+        [{"tokens": list(range(100 + i * 12, 100 + (i + 1) * 12))} for i in range(12)],
+    )
+    dataset_cfg = SingleDatasetConfig(
+        source=IndexedJsonlSource.Config(patterns=(str(path),)),
+        processor=RowToTokens.Config(),
+    )
+    inproc = GrainDataLoader.Config(
+        dataset=dataset_cfg,
+        shuffle=False,
+        repeat=False,
+        num_prefetch_microbatches=2,
+        use_multiprocess_prefetch=False,
+    ).build(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=FakeTokenizer(),
+        max_context_length=16,
+        num_tokens_per_microbatch=16,
+    )
+    mp_loader = GrainDataLoader.Config(
+        dataset=dataset_cfg,
+        shuffle=False,
+        repeat=False,
+        num_prefetch_microbatches=2,
+        use_multiprocess_prefetch=True,
+    ).build(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=FakeTokenizer(),
+        max_context_length=16,
+        num_tokens_per_microbatch=16,
+    )
+    try:
+        inproc_it = iter(inproc)
+        mp_it = iter(mp_loader)
+        first_inproc = [next(inproc_it), next(inproc_it)]
+        first_mp = [next(mp_it), next(mp_it)]
+        for a, b in zip(first_inproc, first_mp):
+            assert torch.equal(a.input, b.input)
+            assert torch.equal(a.labels, b.labels)
+            assert torch.equal(a.positions, b.positions)
+            assert torch.equal(a.padding_mask, b.padding_mask)
+
+        ckpt = mp_loader.state_dict()
+        rest_inproc = [next(inproc_it), next(inproc_it)]
+        rest_mp = [next(mp_it), next(mp_it)]
+        for a, b in zip(rest_inproc, rest_mp):
+            assert torch.equal(a.input, b.input)
+            assert torch.equal(a.labels, b.labels)
+    finally:
+        inproc.close()
+        mp_loader.close()
+
+    resumed = GrainDataLoader.Config(
+        dataset=dataset_cfg,
+        shuffle=False,
+        repeat=False,
+        num_prefetch_microbatches=2,
+        use_multiprocess_prefetch=True,
+    ).build(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=FakeTokenizer(),
+        max_context_length=16,
+        num_tokens_per_microbatch=16,
+    )
+    try:
+        resumed.load_state_dict(ckpt)
+        res_it = iter(resumed)
+        resumed_batches = [next(res_it), next(res_it)]
+        for a, b in zip(rest_inproc, resumed_batches):
+            assert torch.equal(a.input, b.input)
+            assert torch.equal(a.labels, b.labels)
+            assert torch.equal(a.positions, b.positions)
+            assert torch.equal(a.padding_mask, b.padding_mask)
+    finally:
+        resumed.close()
+        assert resumed._iterator._proc is None
